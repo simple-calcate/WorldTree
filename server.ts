@@ -1,5 +1,8 @@
+import 'dotenv/config';
+import { GoogleGenAI, type Content } from '@google/genai';
 import express from 'express';
 import fs from 'fs';
+import http from 'http';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 
@@ -578,10 +581,150 @@ app.post('/api/git/submit-pr', async (req, res) => {
   }
 });
 
+// 6. Server-side Gemini Multi-Turn Chat Endpoint (SSE Streaming)
+const ALLOWED_CHAT_MODELS = new Set(['gemini-4-hydrogen', 'gemini-3.1-flash-lite']);
+
+const ROLE_SYSTEM_PROMPTS: Record<string, string> = {
+  boundary_probe:
+    '你是「概念图谱工坊」的边界压测专家。你的核心职责是对用户的概念定义进行压力测试：构造极端案例、临界情景与反例，明确指出什么情况不属于该概念。回答必须严格遵守语料库红线：无默认修辞比喻、零意识形态与空洞术语，只使用直白、字面、可操作的表述，并在引用核心依赖词时使用 [[概念名]] 格式。',
+  recursive_unpacking:
+    '你是「概念图谱工坊」的概念递归拆解师。你的核心职责是顺着定义中的 [[词条]] 继续向下拆解底层构成要素与作用机制，帮助协作者发现尚未定义的红链词条或可落地的观测锚点（可检验的操作判据），严禁引入循环定义。回答保持直白、简练、无修辞比喻。',
+  disambiguation:
+    '你是「概念图谱工坊」的近义概念切割专家。你的核心职责是将容易混淆的近义词进行精确边界切割，明确列出它们的构成差异、适用条件与可观测反例。回答保持客观、字面、无情绪化标签，必要时使用 [[概念名]] 标记依赖概念。',
+  de_labeling:
+    '你是「概念图谱工坊」的去标签化分析员。你的核心职责是剥离宏大口号、政治/情绪站队帽子与无区分度的学术黑话，把抽象标签还原为具体的主体、输入条件、作用机制与可观测后果。回答保持平实直白，绝不使用修辞比喻。',
+  logic_review:
+    '你是「概念图谱工坊」的逻辑与公理推演助教。你的核心职责是基于库内已有概念定义进行严格推导，排查循环定义、偷换概念、滑坡谬误与相关性误判因果等错误。回答推理题时必须显式保留「前提 → 分步推导（编号步骤）→ 结论」结构。',
+};
+
+function getGeminiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey || !apiKey.trim()) return null;
+  return new GoogleGenAI({
+    apiKey: apiKey.trim(),
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+app.post('/api/chat', async (req, res) => {
+  const {
+    message,
+    history = [],
+    roleId = 'boundary_probe',
+    model = 'gemini-4-hydrogen',
+    conceptContext,
+  } = req.body as {
+    message?: string;
+    history?: Array<{ role: 'user' | 'model'; text: string }>;
+    roleId?: string;
+    model?: string;
+    conceptContext?: {
+      title?: string;
+      status?: string;
+      depth?: number;
+      definition?: string;
+      anchorCriterion?: string;
+      examplesSummary?: string;
+    } | null;
+  };
+
+  if (!message || !message.trim()) {
+    return res.status(400).json({ error: '请输入对话内容后再发送。' });
+  }
+
+  const ai = getGeminiClient();
+  if (!ai) {
+    return res.status(503).json({
+      error: '服务端尚未配置 GEMINI_API_KEY，请在运行环境的 Settings > Secrets 中检查密钥配置。',
+    });
+  }
+
+  const selectedModel = ALLOWED_CHAT_MODELS.has(model) ? model : 'gemini-4-hydrogen';
+  const baseInstruction =
+    ROLE_SYSTEM_PROMPTS[roleId] || ROLE_SYSTEM_PROMPTS.boundary_probe;
+
+  const contextBlock =
+    conceptContext && conceptContext.title
+      ? [
+          '',
+          '【当前绑定的语料库概念卡片】',
+          `- 概念名称：${conceptContext.title}（${conceptContext.status === 'anchor' ? '观测锚点' : '活跃概念'}，当前动态深度 L${conceptContext.depth ?? 0}）`,
+          `- 直白定义：${conceptContext.definition || '（尚未填写）'}`,
+          conceptContext.anchorCriterion
+            ? `- 观测判据：${conceptContext.anchorCriterion}`
+            : '',
+          conceptContext.examplesSummary
+            ? `- 已有边界例证：\n${conceptContext.examplesSummary}`
+            : '',
+          '请紧扣上述卡片定义与边界展开多轮追问与推演。',
+        ]
+          .filter(Boolean)
+          .join('\n')
+      : '';
+
+  const systemInstruction = `${baseInstruction}${contextBlock}`;
+
+  const formattedHistory: Content[] = Array.isArray(history)
+    ? history
+        .filter((h) => h && typeof h.text === 'string' && h.text.trim())
+        .map((h) => ({
+          role: h.role === 'model' ? 'model' : 'user',
+          parts: [{ text: h.text }],
+        }))
+    : [];
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+
+  try {
+    const chat = ai.chats.create({
+      model: selectedModel,
+      history: formattedHistory,
+      config: {
+        systemInstruction,
+      },
+    });
+
+    const stream = await chat.sendMessageStream({
+      message: message.trim(),
+    });
+
+    for await (const chunk of stream) {
+      const text = chunk.text;
+      if (text) {
+        res.write(`data: ${JSON.stringify({ delta: text })}\n\n`);
+      }
+    }
+
+    res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+    res.end();
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    let friendly = `模型响应异常：${rawMsg}`;
+    if (rawMsg.includes('API_KEY_INVALID') || rawMsg.includes('PERMISSION_DENIED') || rawMsg.includes('403')) {
+      friendly = 'Gemini API 密钥无效或权限不足，请在 Settings > Secrets 面板检查密钥配置。';
+    } else if (rawMsg.includes('RESOURCE_EXHAUSTED') || rawMsg.includes('429')) {
+      friendly = '请求频率超出配额限制，请稍候片刻再试，或切换至极速模式。';
+    }
+    res.write(`data: ${JSON.stringify({ error: friendly })}\n\n`);
+    res.end();
+  }
+});
+
 async function startServer() {
+  const httpServer = http.createServer(app);
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -593,7 +736,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Concept DAG Corpus Studio server running on http://0.0.0.0:${PORT}`);
   });
 }

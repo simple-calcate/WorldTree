@@ -5,6 +5,7 @@ const NAV_ITEMS: Array<{ id: WorkspaceTab; label: string }> = [
   { id: 'graph', label: '图谱工作台' },
   { id: 'redlinks', label: '红链任务池' },
   { id: 'logic', label: '逻辑推理库' },
+  { id: 'chat', label: '追问助手' },
   { id: 'export', label: '语料导出' },
 ];
 

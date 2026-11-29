@@ -19,9 +19,22 @@ import type {
 } from '../engine/types';
 import { validateCorpus } from '../engine/validator';
 
-export type WorkspaceTab = 'graph' | 'redlinks' | 'logic' | 'export';
+export type WorkspaceTab = 'graph' | 'redlinks' | 'logic' | 'chat' | 'export';
 export type GraphViewMode = 'subtree' | 'global';
 export type GraphDirection = 'BT' | 'TB';
+export type ChatRoleId =
+  | 'boundary_probe'
+  | 'recursive_unpacking'
+  | 'disambiguation'
+  | 'de_labeling'
+  | 'logic_review';
+export type ChatModelId = 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite';
+
+export interface ChatThreadMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+}
 
 const STORAGE_KEY_STATE = 'concept_dag_studio_local_state_v1';
 
@@ -242,6 +255,18 @@ interface CorpusStoreState {
   revertLogicDraft: (id: string) => void;
   revertAllDrafts: () => void;
 
+  chatMessages: ChatThreadMessage[];
+  chatRoleId: ChatRoleId;
+  chatModel: ChatModelId;
+  chatConceptId: string;
+
+  setChatRoleId: (roleId: ChatRoleId) => void;
+  setChatModel: (model: ChatModelId) => void;
+  setChatConceptId: (conceptId: string) => void;
+  appendChatMessage: (msg: ChatThreadMessage) => void;
+  updateLastAssistantMessage: (text: string) => void;
+  clearChatMessages: () => void;
+
   updateRepoConfig: (patch: Partial<RepoConfig>) => void;
   applySyncedSnapshot: (
     conceptFiles: Array<{ id: string; content: string }>,
@@ -313,6 +338,11 @@ export const useCorpusStore = create<CorpusStoreState>((set, get) => ({
   validationReport: initialValidation,
   draftChanges: initialDrafts,
 
+  chatMessages: [],
+  chatRoleId: 'boundary_probe',
+  chatModel: 'gemini-4-hydrogen',
+  chatConceptId: initial.concepts[0]?.id || '',
+
   setActiveTab: (tab) => set({ activeTab: tab }),
   setGraphViewMode: (mode) => set({ graphViewMode: mode }),
   setGraphDirection: (dir) => set({ graphDirection: dir }),
@@ -325,6 +355,23 @@ export const useCorpusStore = create<CorpusStoreState>((set, get) => ({
   selectLogicCard: (logicId) => set({ selectedLogicId: logicId }),
   setSubmitModalOpen: (open) => set({ submitModalOpen: open }),
   setMobileSheetOpen: (open) => set({ mobileSheetOpen: open }),
+
+  setChatRoleId: (chatRoleId) => set({ chatRoleId }),
+  setChatModel: (chatModel) => set({ chatModel }),
+  setChatConceptId: (chatConceptId) => set({ chatConceptId }),
+  appendChatMessage: (msg) =>
+    set((state) => ({ chatMessages: [...state.chatMessages, msg] })),
+  updateLastAssistantMessage: (text) =>
+    set((state) => {
+      if (state.chatMessages.length === 0) return state;
+      const next = [...state.chatMessages];
+      const last = next[next.length - 1];
+      if (last.role === 'assistant') {
+        next[next.length - 1] = { ...last, text };
+      }
+      return { chatMessages: next };
+    }),
+  clearChatMessages: () => set({ chatMessages: [] }),
 
   updateConcept: (originalId, updated) => {
     const state = get();

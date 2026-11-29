@@ -1,3 +1,4 @@
+import { AssistantChatView } from './components/AssistantChat/AssistantChatView';
 import { ExportPanelView } from './components/ExportPanel/ExportPanelView';
 import { GraphWorkbench } from './components/GraphView/GraphWorkbench';
 import { LogicLibraryView } from './components/LogicLibrary/LogicLibraryView';
@@ -17,6 +18,7 @@ export default function App() {
         {activeTab === 'graph' && <GraphWorkbench />}
         {activeTab === 'redlinks' && <RedLinkPoolView />}
         {activeTab === 'logic' && <LogicLibraryView />}
+        {activeTab === 'chat' && <AssistantChatView />}
         {activeTab === 'export' && <ExportPanelView />}
       </div>
 
