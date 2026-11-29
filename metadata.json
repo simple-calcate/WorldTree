@@ -1,0 +1,6 @@
+{
+  "name": "概念图谱工坊",
+  "description": "本地优先的概念依赖图谱（DAG）与逻辑推理语料库协作应用，支持实时防环校验、红链认领、自由追问对话编辑、一键自动化提交 PR 与大模型训练 JSONL 语料导出。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

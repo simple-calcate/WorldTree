@@ -1,0 +1,27 @@
+name: Corpus DAG & Format CI
+
+on:
+  pull_request:
+    paths:
+      - 'seed-corpus/concepts/**'
+      - 'seed-corpus/logic/**'
+      - 'concepts/**'
+      - 'logic/**'
+
+jobs:
+  validate-corpus:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify Concept DAG Acyclicity & Card Format
+        run: npx tsx scripts/validate-corpus.ts
