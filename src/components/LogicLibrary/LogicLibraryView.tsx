@@ -5,11 +5,14 @@ import {
   Code2,
   FileDiff,
   FileText,
+  Loader2,
   Plus,
   RotateCcw,
   Trash2,
+  Wand2,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
+import { requestFieldAssist } from '../../api/aiFieldAssist';
 import { computeLineDiff } from '../../engine/diff';
 import {
   extractBracketLinks,
@@ -42,10 +45,13 @@ export function LogicLibraryView() {
   const selectNode = useCorpusStore((s) => s.selectNode);
   const setActiveTab = useCorpusStore((s) => s.setActiveTab);
 
+  const concepts = useCorpusStore((s) => s.concepts);
   const [categoryFilter, setCategoryFilter] = useState<LogicCategory | 'all'>('all');
   const [mode, setMode] = useState<LogicEditorMode>('form');
   const [rawText, setRawText] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [aiBusyField, setAiBusyField] = useState<string | null>(null);
+  const [aiError, setAiError] = useState<{ field: string; message: string } | null>(null);
 
   const filteredCards = useMemo(() => {
     if (categoryFilter === 'all') return logicCards;
@@ -66,6 +72,7 @@ export function LogicLibraryView() {
     if (activeCard) {
       setRawText(serializeLogicMarkdown(activeCard));
       setConfirmDelete(false);
+      setAiError(null);
     }
   }, [activeCard?.id]);
 
@@ -381,9 +388,55 @@ export function LogicLibraryView() {
 
                   {/* Premise */}
                   <div>
-                    <label className="block text-xs font-semibold text-slate-800 mb-1.5">
-                      题目与前提（支持 <code className="font-mono text-blue-700">[[</code> 引用库内概念）
-                    </label>
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                      <label className="text-xs font-semibold text-slate-800">
+                        题目与前提（必填 · 支持 <code className="font-mono text-blue-700">[[</code> 引用库内概念）
+                      </label>
+                      <button
+                        type="button"
+                        disabled={aiBusyField !== null}
+                        onClick={async () => {
+                          setAiBusyField('premise');
+                          setAiError(null);
+                          try {
+                            const res = await requestFieldAssist<{ text: string }>(
+                              'logic_premise',
+                              {
+                                title: activeCard.title,
+                                category: LOGIC_CATEGORY_LABELS[activeCard.category],
+                                premise: activeCard.premise,
+                                existingConcepts: concepts.map((c) => c.title),
+                              }
+                            );
+                            if (res.text) patchCard({ premise: res.text });
+                          } catch (err) {
+                            setAiError({
+                              field: 'premise',
+                              message: err instanceof Error ? err.message : 'AI 生成题目与前提失败',
+                            });
+                          } finally {
+                            setAiBusyField(null);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 disabled:opacity-50 border border-blue-200 rounded-md transition-colors whitespace-nowrap"
+                      >
+                        {aiBusyField === 'premise' ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Wand2 className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {aiBusyField === 'premise'
+                            ? '生成中...'
+                            : activeCard.premise.trim()
+                              ? 'AI 优化前提'
+                              : 'AI 生成题目前提'}
+                        </span>
+                      </button>
+                    </div>
+                    {aiError?.field === 'premise' && (
+                      <p className="mb-1.5 text-xs text-red-700">{aiError.message}</p>
+                    )}
                     <BracketAutocompleteTextarea
                       value={activeCard.premise}
                       onChange={(premise) => patchCard({ premise })}
@@ -394,19 +447,66 @@ export function LogicLibraryView() {
 
                   {/* Explicit Step-by-Step CoT */}
                   <div className="space-y-3">
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <label className="text-xs font-semibold text-slate-800">
-                        显式分步推导（至少 2 步）
+                        显式分步推导（必填 · 至少 2 步）
                       </label>
-                      <button
-                        type="button"
-                        onClick={() => patchCard({ steps: [...activeCard.steps, ''] })}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 border border-blue-200 hover:bg-blue-50 rounded-md"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                        <span>追加推导步骤</span>
-                      </button>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={aiBusyField !== null}
+                          onClick={async () => {
+                            if (!activeCard.premise.trim()) {
+                              setAiError({
+                                field: 'steps',
+                                message: '请先填写或生成「题目与前提」，再生成分步推导。',
+                              });
+                              return;
+                            }
+                            setAiBusyField('steps');
+                            setAiError(null);
+                            try {
+                              const res = await requestFieldAssist<{ steps: string[] }>(
+                                'logic_steps',
+                                {
+                                  title: activeCard.title,
+                                  category: LOGIC_CATEGORY_LABELS[activeCard.category],
+                                  premise: activeCard.premise,
+                                  existingConcepts: concepts.map((c) => c.title),
+                                }
+                              );
+                              if (res.steps?.length) patchCard({ steps: res.steps });
+                            } catch (err) {
+                              setAiError({
+                                field: 'steps',
+                                message: err instanceof Error ? err.message : 'AI 生成分步推导失败',
+                              });
+                            } finally {
+                              setAiBusyField(null);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 disabled:opacity-50 border border-blue-200 rounded-md transition-colors whitespace-nowrap"
+                        >
+                          {aiBusyField === 'steps' ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Wand2 className="w-3.5 h-3.5" />
+                          )}
+                          <span>{aiBusyField === 'steps' ? '推导中...' : 'AI 生成分步推导'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => patchCard({ steps: [...activeCard.steps, ''] })}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 border border-slate-200 hover:bg-slate-50 rounded-md whitespace-nowrap"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>追加步骤</span>
+                        </button>
+                      </div>
                     </div>
+                    {aiError?.field === 'steps' && (
+                      <p className="text-xs text-red-700">{aiError.message}</p>
+                    )}
 
                     <div className="space-y-2.5">
                       {activeCard.steps.map((step, idx) => (
@@ -447,9 +547,55 @@ export function LogicLibraryView() {
 
                   {/* Conclusion */}
                   <div>
-                    <label className="block text-xs font-semibold text-slate-800 mb-1.5">
-                      结论
-                    </label>
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                      <label className="text-xs font-semibold text-slate-800">
+                        结论（必填）
+                      </label>
+                      <button
+                        type="button"
+                        disabled={aiBusyField !== null}
+                        onClick={async () => {
+                          if (!activeCard.premise.trim()) {
+                            setAiError({
+                              field: 'conclusion',
+                              message: '请先填写「题目与前提」及分步推导，再生成结论。',
+                            });
+                            return;
+                          }
+                          setAiBusyField('conclusion');
+                          setAiError(null);
+                          try {
+                            const res = await requestFieldAssist<{ text: string }>(
+                              'logic_conclusion',
+                              {
+                                title: activeCard.title,
+                                premise: activeCard.premise,
+                                steps: activeCard.steps.filter((s) => s.trim()),
+                              }
+                            );
+                            if (res.text) patchCard({ conclusion: res.text });
+                          } catch (err) {
+                            setAiError({
+                              field: 'conclusion',
+                              message: err instanceof Error ? err.message : 'AI 总结结论失败',
+                            });
+                          } finally {
+                            setAiBusyField(null);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 disabled:opacity-50 border border-blue-200 rounded-md transition-colors whitespace-nowrap"
+                      >
+                        {aiBusyField === 'conclusion' ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Wand2 className="w-3.5 h-3.5" />
+                        )}
+                        <span>{aiBusyField === 'conclusion' ? '生成中...' : 'AI 总结结论'}</span>
+                      </button>
+                    </div>
+                    {aiError?.field === 'conclusion' && (
+                      <p className="mb-1.5 text-xs text-red-700">{aiError.message}</p>
+                    )}
                     <BracketAutocompleteTextarea
                       value={activeCard.conclusion}
                       onChange={(conclusion) => patchCard({ conclusion })}

@@ -7,13 +7,16 @@ import {
   FileDiff,
   FileText,
   Info,
+  Loader2,
   MessageSquarePlus,
   Plus,
   RotateCcw,
   Trash2,
+  Wand2,
   X,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
+import { requestFieldAssist } from '../../api/aiFieldAssist';
 import { getRedLinkTerm, isRedLinkNodeId } from '../../engine/dagEngine';
 import { computeLineDiff } from '../../engine/diff';
 import {
@@ -56,6 +59,8 @@ export function ConceptEditor({ onCloseMobile }: ConceptEditorProps) {
   const [mode, setMode] = useState<EditorMode>('form');
   const [rawText, setRawText] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [aiBusyField, setAiBusyField] = useState<string | null>(null);
+  const [aiError, setAiError] = useState<{ field: string; message: string } | null>(null);
 
   const isRedLink = selectedNodeId ? isRedLinkNodeId(selectedNodeId) : false;
   const redLinkTerm = isRedLink && selectedNodeId ? getRedLinkTerm(selectedNodeId) : '';
@@ -79,6 +84,7 @@ export function ConceptEditor({ onCloseMobile }: ConceptEditorProps) {
     if (card) {
       setRawText(serializeConceptMarkdown(card));
       setConfirmDelete(false);
+      setAiError(null);
     }
   }, [card?.id]);
 
@@ -569,12 +575,75 @@ export function ConceptEditor({ onCloseMobile }: ConceptEditorProps) {
 
             {/* Plain Definition */}
             <section className="pt-4 border-t border-slate-100">
-              <div className="flex items-center justify-between gap-2 mb-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
                 <label className="text-xs font-semibold text-slate-800">
-                  直白定义（输入 <code className="font-mono text-blue-700">[[</code> 自动补全依赖词）
+                  直白定义（必填 · 输入 <code className="font-mono text-blue-700">[[</code> 补全依赖词）
                 </label>
-                <span className="text-[11px] text-slate-400">无默认比喻 · 可操作描述</span>
+                <button
+                  type="button"
+                  disabled={aiBusyField !== null}
+                  onClick={async () => {
+                    setAiBusyField('definition');
+                    setAiError(null);
+                    try {
+                      // Collect upstream dependents so AI strictly avoids introducing cycles
+                      const forbiddenIds = new Set<string>([card.id]);
+                      const queue = [card.id];
+                      while (queue.length > 0) {
+                        const curr = queue.shift()!;
+                        for (const parentId of dagReport.nodes[curr]?.dependents || []) {
+                          if (!forbiddenIds.has(parentId)) {
+                            forbiddenIds.add(parentId);
+                            queue.push(parentId);
+                          }
+                        }
+                      }
+                      const forbiddenConcepts = Array.from(forbiddenIds)
+                        .map((id) => dagReport.nodes[id]?.title)
+                        .filter((t): t is string => Boolean(t));
+                      const existingConcepts = concepts
+                        .filter((c) => !forbiddenIds.has(c.id))
+                        .map((c) => c.title);
+
+                      const res = await requestFieldAssist<{ text: string }>(
+                        'concept_definition',
+                        {
+                          title: card.title,
+                          status: card.status,
+                          definition: card.definition,
+                          existingConcepts,
+                          forbiddenConcepts,
+                        }
+                      );
+                      if (res.text) patchCard({ definition: res.text });
+                    } catch (err) {
+                      setAiError({
+                        field: 'definition',
+                        message: err instanceof Error ? err.message : 'AI 生成定义失败',
+                      });
+                    } finally {
+                      setAiBusyField(null);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 disabled:opacity-50 border border-blue-200 rounded-md transition-colors whitespace-nowrap shrink-0"
+                >
+                  {aiBusyField === 'definition' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Wand2 className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {aiBusyField === 'definition'
+                      ? '生成中...'
+                      : card.definition.trim()
+                        ? 'AI 润色定义'
+                        : 'AI 生成定义'}
+                  </span>
+                </button>
               </div>
+              {aiError?.field === 'definition' && (
+                <p className="mb-1.5 text-xs text-red-700">{aiError.message}</p>
+              )}
               <BracketAutocompleteTextarea
                 value={card.definition}
                 onChange={(definition) => patchCard({ definition })}
@@ -609,15 +678,48 @@ export function ConceptEditor({ onCloseMobile }: ConceptEditorProps) {
 
             {/* Observation Anchor Criterion */}
             <section className="pt-4 border-t border-slate-100">
-              <div className="flex items-center justify-between gap-2 mb-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
                 <label className="text-xs font-semibold text-slate-800">
                   观测判据
                   {card.status === 'anchor' && (
                     <span className="ml-1.5 text-red-600 font-normal">（观测锚点必填）</span>
                   )}
                 </label>
-                <span className="text-[11px] text-slate-400">可观测 / 可检验操作动作</span>
+                <button
+                  type="button"
+                  disabled={aiBusyField !== null}
+                  onClick={async () => {
+                    setAiBusyField('anchor');
+                    setAiError(null);
+                    try {
+                      const res = await requestFieldAssist<{ text: string }>('concept_anchor', {
+                        title: card.title,
+                        definition: card.definition,
+                        anchorCriterion: card.anchorCriterion,
+                      });
+                      if (res.text) patchCard({ anchorCriterion: res.text });
+                    } catch (err) {
+                      setAiError({
+                        field: 'anchor',
+                        message: err instanceof Error ? err.message : 'AI 生成观测判据失败',
+                      });
+                    } finally {
+                      setAiBusyField(null);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 disabled:opacity-50 border border-blue-200 rounded-md transition-colors whitespace-nowrap shrink-0"
+                >
+                  {aiBusyField === 'anchor' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Wand2 className="w-3.5 h-3.5" />
+                  )}
+                  <span>{aiBusyField === 'anchor' ? '生成中...' : 'AI 生成观测判据'}</span>
+                </button>
               </div>
+              {aiError?.field === 'anchor' && (
+                <p className="mb-1.5 text-xs text-red-700">{aiError.message}</p>
+              )}
               <BracketAutocompleteTextarea
                 value={card.anchorCriterion}
                 onChange={(anchorCriterion) => patchCard({ anchorCriterion })}
@@ -633,7 +735,7 @@ export function ConceptEditor({ onCloseMobile }: ConceptEditorProps) {
 
             {/* Boundary & Counterexamples */}
             <section className="pt-4 border-t border-slate-100 space-y-3">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-xs font-semibold text-slate-800">边界与反例（必填）</h3>
                   <p className="text-[11px] text-slate-500 mt-0.5">
@@ -641,6 +743,56 @@ export function ConceptEditor({ onCloseMobile }: ConceptEditorProps) {
                   </p>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={aiBusyField !== null}
+                    onClick={async () => {
+                      setAiBusyField('examples');
+                      setAiError(null);
+                      try {
+                        const res = await requestFieldAssist<{
+                          examples: Array<{
+                            kind: 'positive' | 'negative';
+                            content: string;
+                            reason: string;
+                          }>;
+                        }>('concept_examples', {
+                          title: card.title,
+                          definition: card.definition,
+                          existingExamples: card.examples
+                            .filter((e) => e.content.trim())
+                            .map((e) => `[${e.kind === 'positive' ? '正例' : '反例'}] ${e.content}`),
+                        });
+                        if (res.examples?.length) {
+                          const existingNonEmpty = card.examples.filter(
+                            (e) => e.content.trim() || e.reason.trim()
+                          );
+                          const generated: BoundaryExample[] = res.examples.map((ex, i) => ({
+                            id: `ex_ai_${Date.now()}_${i}`,
+                            kind: ex.kind,
+                            content: ex.content,
+                            reason: ex.reason,
+                          }));
+                          patchCard({ examples: [...existingNonEmpty, ...generated] });
+                        }
+                      } catch (err) {
+                        setAiError({
+                          field: 'examples',
+                          message: err instanceof Error ? err.message : 'AI 补充正反例失败',
+                        });
+                      } finally {
+                        setAiBusyField(null);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 disabled:opacity-50 border border-blue-200 rounded-md transition-colors whitespace-nowrap"
+                  >
+                    {aiBusyField === 'examples' ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Wand2 className="w-3 h-3" />
+                    )}
+                    <span>{aiBusyField === 'examples' ? '生成中...' : 'AI 补充正反例'}</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => addExample('negative')}
@@ -659,6 +811,9 @@ export function ConceptEditor({ onCloseMobile }: ConceptEditorProps) {
                   </button>
                 </div>
               </div>
+              {aiError?.field === 'examples' && (
+                <p className="text-xs text-red-700">{aiError.message}</p>
+              )}
 
               {card.examples.length === 0 ? (
                 <p className="text-xs text-slate-500 py-3 text-center border border-dashed border-slate-200 rounded-lg">
@@ -727,7 +882,7 @@ export function ConceptEditor({ onCloseMobile }: ConceptEditorProps) {
 
             {/* Free Follow-up Multi-turn Dialogues */}
             <section className="pt-4 border-t border-slate-100 space-y-3">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-xs font-semibold text-slate-800">
                     自由追问与推演（{card.dialogues.length} 个分支）
@@ -736,15 +891,67 @@ export function ConceptEditor({ onCloseMobile }: ConceptEditorProps) {
                     用于生成高质量多轮长对话训练数据，支持 4 类推演模式。
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={addDialogueBranch}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-blue-700 border border-blue-200 hover:bg-blue-50 rounded-md transition-colors whitespace-nowrap shrink-0"
-                >
-                  <MessageSquarePlus className="w-3.5 h-3.5" />
-                  <span>新增追问分支</span>
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={aiBusyField !== null}
+                    onClick={async () => {
+                      setAiBusyField('dialogue_new');
+                      setAiError(null);
+                      try {
+                        const res = await requestFieldAssist<{
+                          title: string;
+                          type: DialogueType;
+                          turns: Array<{ role: 'user' | 'assistant'; content: string }>;
+                        }>('concept_dialogue_branch', {
+                          title: card.title,
+                          definition: card.definition,
+                          dialogueType: 'boundary_probe',
+                        });
+                        if (res.turns?.length) {
+                          const newBranch: DialogueBranch = {
+                            id: `br_ai_${Date.now()}`,
+                            title: res.title || 'AI 边界追问',
+                            type: res.type || 'boundary_probe',
+                            turns: res.turns.map((t, i) => ({
+                              id: `t_ai_${Date.now()}_${i}`,
+                              role: t.role,
+                              content: t.content,
+                            })),
+                          };
+                          patchCard({ dialogues: [...card.dialogues, newBranch] });
+                        }
+                      } catch (err) {
+                        setAiError({
+                          field: 'dialogue_new',
+                          message: err instanceof Error ? err.message : 'AI 生成追问分支失败',
+                        });
+                      } finally {
+                        setAiBusyField(null);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 disabled:opacity-50 border border-blue-200 rounded-md transition-colors whitespace-nowrap"
+                  >
+                    {aiBusyField === 'dialogue_new' ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Wand2 className="w-3.5 h-3.5" />
+                    )}
+                    <span>{aiBusyField === 'dialogue_new' ? '生成中...' : 'AI 生成追问'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={addDialogueBranch}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 border border-slate-200 hover:bg-slate-50 rounded-md transition-colors whitespace-nowrap"
+                  >
+                    <MessageSquarePlus className="w-3.5 h-3.5" />
+                    <span>手动新增</span>
+                  </button>
+                </div>
               </div>
+              {aiError?.field === 'dialogue_new' && (
+                <p className="text-xs text-red-700">{aiError.message}</p>
+              )}
 
               {card.dialogues.map((branch, bIdx) => (
                 <div
@@ -822,14 +1029,83 @@ export function ConceptEditor({ onCloseMobile }: ConceptEditorProps) {
                     ))}
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => addTurnPair(branch.id)}
-                    className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-900"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>追加一轮问答 (U + A)</span>
-                  </button>
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => addTurnPair(branch.id)}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-900"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>追加一轮问答 (U + A)</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={aiBusyField !== null}
+                      onClick={async () => {
+                        const lastUser = [...branch.turns]
+                          .reverse()
+                          .find((t) => t.role === 'user' && t.content.trim());
+                        if (!lastUser) {
+                          setAiError({
+                            field: `branch_${branch.id}`,
+                            message: '请先在追问者 (U) 输入框填写问题，再让 AI 补全回答。',
+                          });
+                          return;
+                        }
+                        setAiBusyField(`branch_${branch.id}`);
+                        setAiError(null);
+                        try {
+                          const historyText = branch.turns
+                            .filter((t) => t.id !== lastUser.id && t.content.trim())
+                            .map((t) => `${t.role === 'user' ? 'U' : 'A'}: ${t.content}`)
+                            .join('\n');
+                          const res = await requestFieldAssist<{ text: string }>(
+                            'concept_dialogue_reply',
+                            {
+                              title: card.title,
+                              definition: card.definition,
+                              question: lastUser.content,
+                              historyText,
+                            }
+                          );
+                          if (res.text) {
+                            const lastTurn = branch.turns[branch.turns.length - 1];
+                            if (lastTurn && lastTurn.role === 'assistant' && !lastTurn.content.trim()) {
+                              updateTurn(branch.id, lastTurn.id, res.text);
+                            } else {
+                              updateBranch(branch.id, {
+                                turns: [
+                                  ...branch.turns,
+                                  { id: `t_ai_${Date.now()}`, role: 'assistant', content: res.text },
+                                ],
+                              });
+                            }
+                          }
+                        } catch (err) {
+                          setAiError({
+                            field: `branch_${branch.id}`,
+                            message: err instanceof Error ? err.message : 'AI 生成回答失败',
+                          });
+                        } finally {
+                          setAiBusyField(null);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 disabled:opacity-50 border border-blue-200 rounded-md transition-colors whitespace-nowrap"
+                    >
+                      {aiBusyField === `branch_${branch.id}` ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Wand2 className="w-3 h-3" />
+                      )}
+                      <span>
+                        {aiBusyField === `branch_${branch.id}` ? '回答中...' : 'AI 补全严谨回答'}
+                      </span>
+                    </button>
+                  </div>
+                  {aiError?.field === `branch_${branch.id}` && (
+                    <p className="text-xs text-red-700">{aiError.message}</p>
+                  )}
                 </div>
               ))}
             </section>
