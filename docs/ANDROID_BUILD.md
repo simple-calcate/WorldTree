@@ -52,10 +52,10 @@ Install and configure the following tools before initializing or building Androi
      export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
      ```
 5. **Android NDK (`NDK_HOME`)**
-   - Install NDK (e.g. `ndk;27.2.12479018` or `ndk;26.3.11579264`) via `sdkmanager`:
+   - Install NDK r29 (`ndk;29.0.14206865`, supports Android 16 / API 36+) via `sdkmanager`:
      ```bash
-     sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018"
-     export NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
+     sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;29.0.14206865"
+     export NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
      ```
 6. **Rust Android Compilation Targets**
    ```bash
