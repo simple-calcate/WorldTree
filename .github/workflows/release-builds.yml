@@ -138,9 +138,26 @@ jobs:
 
       - name: Install Android NDK and build tools
         run: |
+          echo "Pre-installed NDKs:"
+          ls -la "$ANDROID_HOME/ndk" || true
           sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;29.0.14206865"
-          NDK_PATH="$ANDROID_HOME/ndk/29.0.14206865"
-          test -x "$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android36-clang"
+          echo "Installed NDKs after sdkmanager:"
+          ls -la "$ANDROID_HOME/ndk"
+          NDK_PATH=""
+          for candidate in "$ANDROID_HOME/ndk/29.0.14206865" "${ANDROID_NDK_LATEST_HOME:-}" $(ls -1d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -Vr); do
+            [ -n "$candidate" ] && [ -d "$candidate" ] || continue
+            echo "Checking $candidate:"
+            ls "$candidate/toolchains/llvm/prebuilt/linux-x86_64/bin/"aarch64-linux-android*-clang 2>/dev/null | tail -n 5 || true
+            if [ -x "$candidate/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android36-clang" ]; then
+              NDK_PATH="$candidate"
+              break
+            fi
+          done
+          if [ -z "$NDK_PATH" ]; then
+            echo "ERROR: No installed NDK provides aarch64-linux-android36-clang" >&2
+            exit 1
+          fi
+          echo "Selected NDK_HOME=$NDK_PATH"
           echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
           echo "NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
 
