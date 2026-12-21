@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=WorldTree
+GenericName=Concept Dependency Workbench
+Comment=概念依赖图谱与逻辑推理语料库工作台
+Exec=worldtree-desktop
+Icon=worldtree-desktop
+Terminal=false
+Categories=Education;Science;Development;
+StartupWMClass=worldtree-desktop
+Keywords=KnowledgeMap;DAG;Ontology;Corpus;Reasoning;

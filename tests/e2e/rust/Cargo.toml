@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = ["."]
+
+[package]
+name = "worldtree-e2e"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[features]
+default = []
+desktop = ["dep:worldtree-desktop"]
+
+[dependencies]
+serde_json = "1.0"
+base64 = "0.22"
+worldtree-desktop = { path = "../../../crates/worldtree-desktop", optional = true }
+
+[dev-dependencies]
+worldtree-core = { path = "../../../crates/worldtree-core" }
+serde = { version = "1.0", features = ["derive"] }
+tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "time", "sync"] }
+
+[[test]]
+name = "tier1_desktop"
+required-features = ["desktop"]
+
+[[test]]
+name = "tier2_desktop_boundaries"
+required-features = ["desktop"]
+
+[[test]]
+name = "tier3_desktop_pairwise"
+required-features = ["desktop"]
+
+[[test]]
+name = "tier4_desktop_scenarios"
+required-features = ["desktop"]

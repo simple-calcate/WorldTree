@@ -2,6 +2,8 @@ import {
   AlertCircle,
   ArrowUpRight,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Code2,
   FileDiff,
   FileText,
@@ -10,10 +12,16 @@ import {
   RotateCcw,
   Trash2,
   Wand2,
+  X,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { requestFieldAssist } from '../../api/aiFieldAssist';
-import { computeLineDiff } from '../../engine/diff';
+import { diffCardDraftViaBridge, isTauriRuntime } from '../../bridge/tauriBridge';
+import { computeLineDiff, type DiffLine } from '../../engine/diff';
+import {
+  resolveMarkdownCardIdEdit,
+  shouldRefreshMarkdownSource,
+} from '../../engine/editorSync';
 import {
   extractBracketLinks,
   parseLogicMarkdown,
@@ -36,6 +44,7 @@ export function LogicLibraryView() {
   const validationReport = useCorpusStore((s) => s.validationReport);
   const baselineLogic = useCorpusStore((s) => s.baselineLogic);
   const draftChanges = useCorpusStore((s) => s.draftChanges);
+  const externalSyncSeq = useCorpusStore((s) => s.externalSyncSeq);
 
   const selectLogicCard = useCorpusStore((s) => s.selectLogicCard);
   const updateLogicCard = useCorpusStore((s) => s.updateLogicCard);
@@ -52,6 +61,28 @@ export function LogicLibraryView() {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [aiBusyField, setAiBusyField] = useState<string | null>(null);
   const [aiError, setAiError] = useState<{ field: string; message: string } | null>(null);
+  const [mobileListOpen, setMobileListOpen] = useState(false);
+  const [rustDiffLines, setRustDiffLines] = useState<DiffLine[] | null>(null);
+  const [idCollisionError, setIdCollisionError] = useState<string | null>(null);
+  const [yamlParseError, setYamlParseError] = useState<string | null>(null);
+
+  const isLocalTextareaEditRef = useRef(false);
+  const prevCardIdRef = useRef<string | null>(null);
+  const lastExternalSyncSeqRef = useRef<number>(externalSyncSeq);
+  const isMountedRef = useRef(true);
+  const assistSeqRef = useRef(0);
+  const assistAbortRef = useRef<AbortController | null>(null);
+  const activeCardIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      assistSeqRef.current += 1;
+      assistAbortRef.current?.abort();
+      assistAbortRef.current = null;
+    };
+  }, []);
 
   const filteredCards = useMemo(() => {
     if (categoryFilter === 'all') return logicCards;
@@ -62,6 +93,7 @@ export function LogicLibraryView() {
     () => logicCards.find((c) => c.id === selectedLogicId) || filteredCards[0] || null,
     [logicCards, selectedLogicId, filteredCards]
   );
+  activeCardIdRef.current = activeCard?.id ?? null;
 
   const activeIssues = activeCard ? validationReport.byCardId[activeCard.id] || [] : [];
   const activeDraft = activeCard
@@ -69,45 +101,194 @@ export function LogicLibraryView() {
     : undefined;
 
   useEffect(() => {
-    if (activeCard) {
-      setRawText(serializeLogicMarkdown(activeCard));
+    if (!activeCard) {
+      if (prevCardIdRef.current !== null) {
+        assistSeqRef.current += 1;
+        assistAbortRef.current?.abort();
+        assistAbortRef.current = null;
+        setAiBusyField(null);
+      }
+      prevCardIdRef.current = null;
+      lastExternalSyncSeqRef.current = externalSyncSeq;
+      setIdCollisionError(null);
+      setYamlParseError(null);
+      return;
+    }
+    const idChanged = prevCardIdRef.current !== activeCard.id;
+    const externalChanged = lastExternalSyncSeqRef.current !== externalSyncSeq;
+    prevCardIdRef.current = activeCard.id;
+    lastExternalSyncSeqRef.current = externalSyncSeq;
+
+    if (idChanged && !isLocalTextareaEditRef.current) {
+      assistSeqRef.current += 1;
+      assistAbortRef.current?.abort();
+      assistAbortRef.current = null;
+      setAiBusyField(null);
       setConfirmDelete(false);
       setAiError(null);
+      setIdCollisionError(null);
+      setYamlParseError(null);
+    } else if (externalChanged && !isLocalTextareaEditRef.current) {
+      setIdCollisionError(null);
+      setYamlParseError(null);
     }
-  }, [activeCard?.id]);
+
+    const isLocalEdit = isLocalTextareaEditRef.current;
+    isLocalTextareaEditRef.current = false;
+
+    if (
+      shouldRefreshMarkdownSource({
+        mode,
+        isLocalTextareaEdit: isLocalEdit,
+        idChanged,
+        externalChanged,
+      })
+    ) {
+      setRawText(serializeLogicMarkdown(activeCard));
+    }
+  }, [activeCard, externalSyncSeq, mode]);
+
+  useEffect(() => {
+    if (mode !== 'diff' || !activeCard || !isTauriRuntime()) {
+      setRustDiffLines(null);
+      return;
+    }
+    let cancelled = false;
+    diffCardDraftViaBridge(
+      'logic',
+      activeCard.id,
+      baselineLogic[activeCard.id] || '',
+      serializeLogicMarkdown(activeCard)
+    )
+      .then((lines) => {
+        if (!cancelled) setRustDiffLines(lines);
+      })
+      .catch(() => {
+        if (!cancelled) setRustDiffLines(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, activeCard, baselineLogic]);
 
   const handleSwitchMode = (nextMode: LogicEditorMode) => {
+    setIdCollisionError(null);
+    setYamlParseError(null);
     if (activeCard && nextMode === 'markdown') {
       setRawText(serializeLogicMarkdown(activeCard));
     }
     setMode(nextMode);
   };
 
-  const patchCard = (patch: Partial<LogicCard>) => {
-    if (!activeCard) return;
-    const next: LogicCard = { ...activeCard, ...patch };
-    // Auto-sync relatedConcepts IDs from [[...]] references when editing guided form
+  const applyLogicPatch = (baseCard: LogicCard, patch: Partial<LogicCard>) => {
+    const next: LogicCard = { ...baseCard, ...patch };
+    const latestDag = useCorpusStore.getState().dagReport;
     const fullText = [next.premise, ...next.steps, next.conclusion].join('\n');
     const referencedTerms = extractBracketLinks(fullText);
     const resolvedIds = Array.from(
       new Set(
         referencedTerms
-          .map((t) => dagReport.termToNodeId[t])
+          .map((t) => latestDag.termToNodeId[t])
           .filter((id): id is string => Boolean(id))
       )
     );
     if (resolvedIds.length > 0 && patch.relatedConcepts === undefined) {
       next.relatedConcepts = resolvedIds;
     }
-    updateLogicCard(activeCard.id, next);
+    updateLogicCard(baseCard.id, next);
+  };
+
+  const patchCard = (patch: Partial<LogicCard>) => {
+    if (!activeCard) return;
+    const latest =
+      useCorpusStore.getState().logicCards.find((l) => l.id === activeCard.id) || activeCard;
+    applyLogicPatch(latest, patch);
+  };
+
+  const runLogicFieldAssist = async <T,>(
+    fieldKey: string,
+    assistType: Parameters<typeof requestFieldAssist>[0],
+    payload: Record<string, unknown>,
+    buildPatch: (latestCard: LogicCard, res: T) => Partial<LogicCard> | null,
+    fallbackErrMsg: string
+  ) => {
+    if (!activeCard) return;
+    const targetCardId = activeCard.id;
+    assistAbortRef.current?.abort();
+    const controller = new AbortController();
+    assistAbortRef.current = controller;
+    const seq = ++assistSeqRef.current;
+
+    setAiBusyField(fieldKey);
+    setAiError(null);
+    try {
+      const res = await requestFieldAssist<T>(assistType, payload, {
+        signal: controller.signal,
+      });
+      if (
+        !isMountedRef.current ||
+        controller.signal.aborted ||
+        assistSeqRef.current !== seq ||
+        activeCardIdRef.current !== targetCardId
+      ) {
+        return;
+      }
+      const latestCard = useCorpusStore
+        .getState()
+        .logicCards.find((l) => l.id === targetCardId);
+      if (!latestCard) return;
+      const patch = buildPatch(latestCard, res);
+      if (patch) {
+        applyLogicPatch(latestCard, patch);
+      }
+    } catch (err) {
+      if (
+        controller.signal.aborted ||
+        !isMountedRef.current ||
+        assistSeqRef.current !== seq ||
+        activeCardIdRef.current !== targetCardId
+      ) {
+        return;
+      }
+      setAiError({
+        field: fieldKey,
+        message: err instanceof Error ? err.message : fallbackErrMsg,
+      });
+    } finally {
+      if (isMountedRef.current && assistSeqRef.current === seq) {
+        if (assistAbortRef.current === controller) {
+          assistAbortRef.current = null;
+        }
+        setAiBusyField(null);
+      }
+    }
   };
 
   const handleRawMarkdownChange = (nextMd: string) => {
     if (!activeCard) return;
+    isLocalTextareaEditRef.current = true;
     setRawText(nextMd);
-    const parsed = parseLogicMarkdown(nextMd, activeCard.id);
-    if (!parsed.id.trim()) parsed.id = activeCard.id;
-    updateLogicCard(activeCard.id, parsed);
+    let parsed: LogicCard;
+    try {
+      parsed = parseLogicMarkdown(nextMd, activeCard.id);
+      setYamlParseError(null);
+    } catch (err) {
+      setYamlParseError(err instanceof Error ? err.message : 'YAML 头信息解析失败');
+      return;
+    }
+    const { nextCard, collidingId } = resolveMarkdownCardIdEdit({
+      activeId: activeCard.id,
+      parsed,
+      existingCards: logicCards,
+    });
+    if (collidingId) {
+      setIdCollisionError(
+        `已存在 ID 为「${collidingId}」的逻辑推理卡片，当前暂保留原 ID「${activeCard.id}」，请继续输入或改用其他 ID。`
+      );
+    } else {
+      setIdCollisionError(null);
+    }
+    updateLogicCard(activeCard.id, nextCard);
   };
 
   const referencedTerms = useMemo(() => {
@@ -125,27 +306,65 @@ export function LogicLibraryView() {
 
   const diffLines =
     activeCard && mode === 'diff'
-      ? computeLineDiff(baselineLogic[activeCard.id] || '', serializeLogicMarkdown(activeCard))
+      ? rustDiffLines ??
+        computeLineDiff(baselineLogic[activeCard.id] || '', serializeLogicMarkdown(activeCard))
       : [];
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden bg-slate-50">
-      {/* Left List Sidebar */}
-      <aside className="w-full lg:w-80 xl:w-96 shrink-0 bg-white border-b lg:border-b-0 lg:border-r border-slate-200 flex flex-col max-h-64 lg:max-h-none">
-        <div className="p-4 border-b border-slate-200 space-y-3 shrink-0">
-          <div className="flex items-center justify-between gap-2">
+    <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden bg-[#f9f9ff]">
+      {/* Mobile Compact Question Picker Bar */}
+      <div className="lg:hidden shrink-0 bg-white border-b border-[#cbd5e1] px-3 py-2 flex items-center justify-between gap-2">
+        <button
+          type="button"
+          onClick={() => setMobileListOpen((v) => !v)}
+          className="min-w-0 flex-1 flex items-center gap-2 text-left"
+        >
+          <span className="px-1.5 py-0.5 rounded-[4px] bg-[#eff6ff] text-[#1b365d] font-mono text-[11px] font-semibold shrink-0 tabular-nums">
+            {filteredCards.length} 题
+          </span>
+          <span className="text-sm font-semibold text-[#111c2d] truncate">
+            {activeCard ? activeCard.title : '选择推理题'}
+          </span>
+          {mobileListOpen ? (
+            <ChevronUp className="w-4 h-4 text-[#44474e] shrink-0" />
+          ) : (
+            <ChevronDown className="w-4 h-4 text-[#44474e] shrink-0" />
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            createLogicCard();
+            setMobileListOpen(false);
+          }}
+          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-[#1b365d] rounded-[4px] shrink-0 whitespace-nowrap"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          <span>新建</span>
+        </button>
+      </div>
+
+      {/* Left List Sidebar (Collapsible on mobile, docked on lg+) */}
+      <aside
+        className={`${
+          mobileListOpen ? 'flex max-h-64' : 'hidden'
+        } lg:flex lg:w-80 xl:w-96 shrink-0 bg-white border-b lg:border-b-0 lg:border-r border-[#cbd5e1] flex-col lg:max-h-none`}
+      >
+        <div className="p-3.5 sm:p-4 border-b border-[#cbd5e1] space-y-2.5 shrink-0">
+          <div className="hidden lg:flex items-center justify-between gap-2">
             <div>
-              <h1 className="font-display text-base font-bold text-slate-950">
+              <h1 className="font-display text-base font-bold text-[#111c2d]">
                 逻辑与复杂推理库
               </h1>
-              <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+              <p className="text-xs text-[#44474e] mt-0.5 tabular-nums">
                 共 {logicCards.length} 道显式分步推导题
               </p>
             </div>
             <button
               type="button"
               onClick={() => createLogicCard()}
-              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-white bg-[#1b365d] hover:bg-[#002046] rounded-[4px] transition-colors whitespace-nowrap"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>新建推理题</span>
@@ -156,7 +375,7 @@ export function LogicLibraryView() {
             value={categoryFilter}
             onChange={(e) => setCategoryFilter(e.target.value as LogicCategory | 'all')}
             aria-label="按推理类别筛选"
-            className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs text-slate-700 focus:border-blue-600 focus:bg-white focus:outline-none"
+            className="w-full rounded-[4px] border border-[#cbd5e1] bg-[#f9f9ff] px-3 py-1.5 text-xs text-[#111c2d] focus:border-[#1b365d] focus:bg-white focus:outline-none"
           >
             <option value="all">全部推理类型（{logicCards.length}）</option>
             {(Object.keys(LOGIC_CATEGORY_LABELS) as LogicCategory[]).map((cat) => (
@@ -168,7 +387,7 @@ export function LogicLibraryView() {
           </select>
         </div>
 
-        <ul className="flex-1 overflow-y-auto divide-y divide-slate-100">
+        <ul className="flex-1 overflow-y-auto divide-y divide-[#e2e8f0]">
           {filteredCards.map((card) => {
             const isSelected = activeCard?.id === card.id;
             const hasErr = (validationReport.byCardId[card.id] || []).some(
@@ -182,31 +401,34 @@ export function LogicLibraryView() {
               <li key={card.id}>
                 <button
                   type="button"
-                  onClick={() => selectLogicCard(card.id)}
+                  onClick={() => {
+                    selectLogicCard(card.id);
+                    setMobileListOpen(false);
+                  }}
                   className={`w-full px-4 py-3 text-left transition-colors ${
-                    isSelected ? 'bg-blue-50/70' : 'hover:bg-slate-50'
+                    isSelected ? 'bg-[#eff6ff]' : 'hover:bg-[#f9f9ff]'
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500">
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-[#44474e]">
                     <span>{LOGIC_CATEGORY_LABELS[card.category]}</span>
-                    <span className="tabular-nums">
+                    <span className="font-mono tabular-nums">
                       {hasErr ? (
-                        <span className="text-red-600 font-medium">校验未过</span>
+                        <span className="text-[#be123c] font-semibold">校验未过</span>
                       ) : isDraft ? (
-                        <span className="text-amber-700 font-medium">草稿</span>
+                        <span className="text-[#1b365d] font-semibold">草稿</span>
                       ) : (
-                        <span>{card.steps.filter((s) => s.trim()).length} 步推导</span>
+                        <span>{card.steps.filter((s) => s.trim()).length} 步</span>
                       )}
                     </span>
                   </div>
                   <div
-                    className={`mt-1 text-sm font-semibold truncate ${
-                      isSelected ? 'text-blue-950' : 'text-slate-900'
+                    className={`mt-1 font-display text-sm font-semibold truncate ${
+                      isSelected ? 'text-[#002046]' : 'text-[#111c2d]'
                     }`}
                   >
                     {card.title || '未命名推理题'}
                   </div>
-                  <p className="mt-1 text-xs text-slate-500 line-clamp-1">
+                  <p className="mt-0.5 text-xs text-[#44474e] line-clamp-1">
                     {card.premise || '待填写题目与前提...'}
                   </p>
                 </button>
@@ -220,11 +442,11 @@ export function LogicLibraryView() {
       <main className="flex-1 min-h-0 flex flex-col overflow-hidden bg-white">
         {!activeCard ? (
           <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
-            <p className="text-sm font-medium text-slate-900">暂无选中的逻辑推理卡片</p>
+            <p className="text-sm font-medium text-[#111c2d]">暂无选中的逻辑推理卡片</p>
             <button
               type="button"
               onClick={() => createLogicCard()}
-              className="mt-3 inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg"
+              className="mt-3 inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-[#1b365d] hover:bg-[#002046] rounded-[4px]"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>创建第一道逻辑推理题</span>
@@ -233,52 +455,54 @@ export function LogicLibraryView() {
         ) : (
           <>
             {/* Editor Header */}
-            <div className="px-5 py-3.5 border-b border-slate-200 shrink-0 flex flex-wrap items-center justify-between gap-3">
+            <div className="px-4 py-3 border-b border-[#cbd5e1] shrink-0 flex flex-wrap items-center justify-between gap-2.5">
               <div className="min-w-0">
-                <div className="flex items-center gap-2 text-xs text-slate-500">
+                <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-[#44474e]">
                   <span>{LOGIC_CATEGORY_LABELS[activeCard.category]}</span>
                   <span aria-hidden="true">·</span>
-                  <span className="font-mono">logic/{activeCard.id}.md</span>
+                  <span className="truncate">logic/{activeCard.id}.md</span>
                 </div>
-                <h2 className="mt-0.5 font-display text-lg font-bold text-slate-950 truncate">
+                <h2 className="mt-0.5 font-display text-lg font-bold text-[#111c2d] truncate">
                   {activeCard.title || '未命名推理题'}
                 </h2>
               </div>
 
-              <div className="flex items-center gap-2">
-                <div className="inline-flex items-center p-0.5 bg-slate-100 rounded-lg">
+              <div className="flex flex-wrap items-center gap-2 max-w-full">
+                <div className="inline-flex items-center p-0.5 bg-[#f9f9ff] border border-[#cbd5e1] rounded-[4px]">
                   <button
                     type="button"
                     onClick={() => handleSwitchMode('form')}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-[4px] transition-colors whitespace-nowrap ${
                       mode === 'form'
-                        ? 'bg-white text-slate-950 shadow-2xs'
-                        : 'text-slate-600 hover:text-slate-900'
+                        ? 'bg-[#1b365d] text-white'
+                        : 'text-[#44474e] hover:text-[#111c2d]'
                     }`}
                   >
                     <FileText className="w-3.5 h-3.5" />
-                    <span>引导式表单</span>
+                    <span className="sm:hidden">表单</span>
+                    <span className="hidden sm:inline">引导式表单</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => handleSwitchMode('markdown')}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-[4px] transition-colors whitespace-nowrap ${
                       mode === 'markdown'
-                        ? 'bg-white text-slate-950 shadow-2xs'
-                        : 'text-slate-600 hover:text-slate-900'
+                        ? 'bg-[#1b365d] text-white'
+                        : 'text-[#44474e] hover:text-[#111c2d]'
                     }`}
                   >
                     <Code2 className="w-3.5 h-3.5" />
-                    <span>Markdown 源码</span>
+                    <span className="sm:hidden">源码</span>
+                    <span className="hidden sm:inline">Markdown 源码</span>
                   </button>
                   {activeDraft && (
                     <button
                       type="button"
                       onClick={() => handleSwitchMode('diff')}
-                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-[4px] transition-colors whitespace-nowrap ${
                         mode === 'diff'
-                          ? 'bg-white text-slate-950 shadow-2xs'
-                          : 'text-slate-600 hover:text-slate-900'
+                          ? 'bg-[#1b365d] text-white'
+                          : 'text-[#44474e] hover:text-[#111c2d]'
                       }`}
                     >
                       <FileDiff className="w-3.5 h-3.5" />
@@ -291,7 +515,7 @@ export function LogicLibraryView() {
                   <button
                     type="button"
                     onClick={() => revertLogicDraft(activeCard.id)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-950 hover:bg-slate-100 rounded-md"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#44474e] hover:text-[#111c2d] border border-[#cbd5e1] hover:bg-[#f9f9ff] rounded-[4px] whitespace-nowrap"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
                     <span>撤销</span>
@@ -301,10 +525,48 @@ export function LogicLibraryView() {
             </div>
 
             {/* Live Validation Strip */}
-            <div className="px-5 py-2.5 border-b border-slate-200 bg-slate-50/70 shrink-0">
+            <div className="px-4 py-2 border-b border-[#cbd5e1] bg-[#f9f9ff] shrink-0 space-y-1.5">
+              {yamlParseError && (
+                <div
+                  role="alert"
+                  className="flex items-start justify-between gap-2 rounded-[4px] border border-[#be123c] bg-[#fff1f2] px-2.5 py-1.5 text-xs text-[#be123c]"
+                >
+                  <div className="flex items-start gap-2 min-w-0">
+                    <AlertCircle className="w-3.5 h-3.5 text-[#ba1a1a] shrink-0 mt-0.5" />
+                    <p className="font-medium leading-snug break-words">{yamlParseError}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setYamlParseError(null)}
+                    aria-label="关闭 YAML 解析错误提示"
+                    className="p-0.5 text-[#be123c] hover:bg-[#be123c]/10 rounded-[4px] shrink-0"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              )}
+              {idCollisionError && (
+                <div
+                  role="alert"
+                  className="flex items-start justify-between gap-2 rounded-[4px] border border-[#be123c] bg-[#fff1f2] px-2.5 py-1.5 text-xs text-[#be123c]"
+                >
+                  <div className="flex items-start gap-2 min-w-0">
+                    <AlertCircle className="w-3.5 h-3.5 text-[#ba1a1a] shrink-0 mt-0.5" />
+                    <p className="font-medium leading-snug break-words">{idCollisionError}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setIdCollisionError(null)}
+                    aria-label="关闭 ID 冲突提示"
+                    className="p-0.5 text-[#be123c] hover:bg-[#be123c]/10 rounded-[4px] shrink-0"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              )}
               {activeIssues.length === 0 ? (
-                <div className="flex items-center gap-2 text-xs text-emerald-800">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                <div className="flex items-center gap-2 text-xs text-[#134e4a]">
+                  <CheckCircle2 className="w-4 h-4 text-[#134e4a] shrink-0" />
                   <span>逻辑卡片结构完整：包含明确前提、分步 CoT 推导链与结论。</span>
                 </div>
               ) : (
@@ -312,9 +574,9 @@ export function LogicLibraryView() {
                   {activeIssues.map((issue) => (
                     <div
                       key={issue.id}
-                      className="flex items-center gap-2 rounded-md border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs text-red-900"
+                      className="flex items-center gap-2 rounded-[4px] border border-[#be123c] bg-[#fff1f2] px-2.5 py-1.5 text-xs text-[#be123c]"
                     >
-                      <AlertCircle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                      <AlertCircle className="w-3.5 h-3.5 text-[#ba1a1a] shrink-0" />
                       <span>{issue.message}</span>
                     </div>
                   ))}
@@ -323,25 +585,25 @@ export function LogicLibraryView() {
             </div>
 
             {/* Editor Content */}
-            <div className="flex-1 overflow-y-auto p-5 sm:p-6">
+            <div className="flex-1 overflow-y-auto p-4 sm:p-6">
               {mode === 'markdown' ? (
                 <textarea
                   value={rawText}
                   onChange={(e) => handleRawMarkdownChange(e.target.value)}
                   spellCheck={false}
-                  className="w-full min-h-[480px] rounded-lg border border-slate-200 bg-slate-950 text-slate-100 font-mono text-xs leading-relaxed p-4 focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  className="w-full min-h-[420px] rounded-[4px] border border-[#cbd5e1] bg-[#111c2d] text-[#f9f9ff] font-mono text-xs leading-relaxed p-4 focus:outline-none focus:ring-2 focus:ring-[#1b365d]"
                 />
               ) : mode === 'diff' ? (
-                <div className="rounded-lg border border-slate-200 overflow-hidden font-mono text-xs">
+                <div className="rounded-[4px] border border-[#cbd5e1] overflow-hidden font-mono text-xs">
                   {diffLines.map((line, idx) => (
                     <div
                       key={idx}
                       className={`px-3 py-0.5 whitespace-pre-wrap break-all ${
                         line.type === 'added'
-                          ? 'bg-emerald-50 text-emerald-950'
+                          ? 'bg-[#f0fdf4] text-[#134e4a]'
                           : line.type === 'removed'
-                            ? 'bg-red-50 text-red-950 line-through'
-                            : 'bg-white text-slate-600'
+                            ? 'bg-[#fff1f2] text-[#be123c] line-through'
+                            : 'bg-white text-[#44474e]'
                       }`}
                     >
                       <span className="inline-block w-4 select-none opacity-60">
@@ -352,22 +614,22 @@ export function LogicLibraryView() {
                   ))}
                 </div>
               ) : (
-                <div className="max-w-3xl space-y-6">
+                <div className="max-w-3xl space-y-5">
                   {/* Meta */}
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
                     <div className="sm:col-span-2">
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                      <label className="block text-xs font-medium text-[#111c2d] mb-1">
                         推理题标题
                       </label>
                       <input
                         type="text"
                         value={activeCard.title}
                         onChange={(e) => patchCard({ title: e.target.value })}
-                        className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-100"
+                        className="w-full rounded-[4px] border border-[#cbd5e1] px-3 py-2 text-sm text-[#111c2d] focus:border-[#1b365d] focus:outline-none focus:ring-2 focus:ring-[#eff6ff]"
                       />
                     </div>
                     <div>
-                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                      <label className="block text-xs font-medium text-[#111c2d] mb-1">
                         推理分类
                       </label>
                       <select
@@ -375,7 +637,7 @@ export function LogicLibraryView() {
                         onChange={(e) =>
                           patchCard({ category: e.target.value as LogicCategory })
                         }
-                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                        className="w-full rounded-[4px] border border-[#cbd5e1] bg-white px-3 py-2 text-sm text-[#111c2d] focus:border-[#1b365d] focus:outline-none"
                       >
                         {(Object.keys(LOGIC_CATEGORY_LABELS) as LogicCategory[]).map((cat) => (
                           <option key={cat} value={cat}>
@@ -389,36 +651,28 @@ export function LogicLibraryView() {
                   {/* Premise */}
                   <div>
                     <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
-                      <label className="text-xs font-semibold text-slate-800">
-                        题目与前提（必填 · 支持 <code className="font-mono text-blue-700">[[</code> 引用库内概念）
+                      <label className="text-xs font-semibold text-[#111c2d]">
+                        题目与前提（必填 · 支持{' '}
+                        <code className="font-mono text-[#1b365d]">[[</code> 引用库内概念）
                       </label>
                       <button
                         type="button"
                         disabled={aiBusyField !== null}
                         onClick={async () => {
-                          setAiBusyField('premise');
-                          setAiError(null);
-                          try {
-                            const res = await requestFieldAssist<{ text: string }>(
-                              'logic_premise',
-                              {
-                                title: activeCard.title,
-                                category: LOGIC_CATEGORY_LABELS[activeCard.category],
-                                premise: activeCard.premise,
-                                existingConcepts: concepts.map((c) => c.title),
-                              }
-                            );
-                            if (res.text) patchCard({ premise: res.text });
-                          } catch (err) {
-                            setAiError({
-                              field: 'premise',
-                              message: err instanceof Error ? err.message : 'AI 生成题目与前提失败',
-                            });
-                          } finally {
-                            setAiBusyField(null);
-                          }
+                          await runLogicFieldAssist<{ text: string }>(
+                            'premise',
+                            'logic_premise',
+                            {
+                              title: activeCard.title,
+                              category: LOGIC_CATEGORY_LABELS[activeCard.category],
+                              premise: activeCard.premise,
+                              existingConcepts: concepts.map((c) => c.title),
+                            },
+                            (_latestCard, res) => (res.text ? { premise: res.text } : null),
+                            'AI 生成题目与前提失败'
+                          );
                         }}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 disabled:opacity-50 border border-blue-200 rounded-md transition-colors whitespace-nowrap"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#1b365d] bg-[#eff6ff] hover:bg-[#1b365d] hover:text-white disabled:opacity-50 border border-[#1b365d]/30 rounded-[4px] transition-colors whitespace-nowrap"
                       >
                         {aiBusyField === 'premise' ? (
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -435,7 +689,7 @@ export function LogicLibraryView() {
                       </button>
                     </div>
                     {aiError?.field === 'premise' && (
-                      <p className="mb-1.5 text-xs text-red-700">{aiError.message}</p>
+                      <p className="mb-1.5 text-xs text-[#be123c]">{aiError.message}</p>
                     )}
                     <BracketAutocompleteTextarea
                       value={activeCard.premise}
@@ -448,10 +702,10 @@ export function LogicLibraryView() {
                   {/* Explicit Step-by-Step CoT */}
                   <div className="space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <label className="text-xs font-semibold text-slate-800">
+                      <label className="text-xs font-semibold text-[#111c2d]">
                         显式分步推导（必填 · 至少 2 步）
                       </label>
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <button
                           type="button"
                           disabled={aiBusyField !== null}
@@ -463,29 +717,20 @@ export function LogicLibraryView() {
                               });
                               return;
                             }
-                            setAiBusyField('steps');
-                            setAiError(null);
-                            try {
-                              const res = await requestFieldAssist<{ steps: string[] }>(
-                                'logic_steps',
-                                {
-                                  title: activeCard.title,
-                                  category: LOGIC_CATEGORY_LABELS[activeCard.category],
-                                  premise: activeCard.premise,
-                                  existingConcepts: concepts.map((c) => c.title),
-                                }
-                              );
-                              if (res.steps?.length) patchCard({ steps: res.steps });
-                            } catch (err) {
-                              setAiError({
-                                field: 'steps',
-                                message: err instanceof Error ? err.message : 'AI 生成分步推导失败',
-                              });
-                            } finally {
-                              setAiBusyField(null);
-                            }
+                            await runLogicFieldAssist<{ steps: string[] }>(
+                              'steps',
+                              'logic_steps',
+                              {
+                                title: activeCard.title,
+                                category: LOGIC_CATEGORY_LABELS[activeCard.category],
+                                premise: activeCard.premise,
+                                existingConcepts: concepts.map((c) => c.title),
+                              },
+                              (_latestCard, res) => (res.steps?.length ? { steps: res.steps } : null),
+                              'AI 生成分步推导失败'
+                            );
                           }}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 disabled:opacity-50 border border-blue-200 rounded-md transition-colors whitespace-nowrap"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#1b365d] bg-[#eff6ff] hover:bg-[#1b365d] hover:text-white disabled:opacity-50 border border-[#1b365d]/30 rounded-[4px] transition-colors whitespace-nowrap"
                         >
                           {aiBusyField === 'steps' ? (
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -497,7 +742,7 @@ export function LogicLibraryView() {
                         <button
                           type="button"
                           onClick={() => patchCard({ steps: [...activeCard.steps, ''] })}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 border border-slate-200 hover:bg-slate-50 rounded-md whitespace-nowrap"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#111c2d] border border-[#cbd5e1] hover:bg-[#f9f9ff] rounded-[4px] whitespace-nowrap"
                         >
                           <Plus className="w-3.5 h-3.5" />
                           <span>追加步骤</span>
@@ -505,13 +750,13 @@ export function LogicLibraryView() {
                       </div>
                     </div>
                     {aiError?.field === 'steps' && (
-                      <p className="text-xs text-red-700">{aiError.message}</p>
+                      <p className="text-xs text-[#be123c]">{aiError.message}</p>
                     )}
 
                     <div className="space-y-2.5">
                       {activeCard.steps.map((step, idx) => (
-                        <div key={idx} className="flex items-start gap-2.5">
-                          <span className="mt-2 font-mono text-xs font-semibold text-slate-400 w-5 shrink-0 tabular-nums">
+                        <div key={idx} className="flex items-start gap-2">
+                          <span className="mt-2 font-mono text-xs font-semibold text-[#44474e] w-5 shrink-0 tabular-nums">
                             {idx + 1}.
                           </span>
                           <div className="flex-1 min-w-0">
@@ -535,7 +780,7 @@ export function LogicLibraryView() {
                                 })
                               }
                               aria-label="删除步骤"
-                              className="mt-2 p-1 text-slate-400 hover:text-red-600 rounded"
+                              className="mt-2 p-1 text-[#44474e] hover:text-[#be123c] rounded-[4px]"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
@@ -548,9 +793,7 @@ export function LogicLibraryView() {
                   {/* Conclusion */}
                   <div>
                     <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
-                      <label className="text-xs font-semibold text-slate-800">
-                        结论（必填）
-                      </label>
+                      <label className="text-xs font-semibold text-[#111c2d]">结论（必填）</label>
                       <button
                         type="button"
                         disabled={aiBusyField !== null}
@@ -562,28 +805,19 @@ export function LogicLibraryView() {
                             });
                             return;
                           }
-                          setAiBusyField('conclusion');
-                          setAiError(null);
-                          try {
-                            const res = await requestFieldAssist<{ text: string }>(
-                              'logic_conclusion',
-                              {
-                                title: activeCard.title,
-                                premise: activeCard.premise,
-                                steps: activeCard.steps.filter((s) => s.trim()),
-                              }
-                            );
-                            if (res.text) patchCard({ conclusion: res.text });
-                          } catch (err) {
-                            setAiError({
-                              field: 'conclusion',
-                              message: err instanceof Error ? err.message : 'AI 总结结论失败',
-                            });
-                          } finally {
-                            setAiBusyField(null);
-                          }
+                          await runLogicFieldAssist<{ text: string }>(
+                            'conclusion',
+                            'logic_conclusion',
+                            {
+                              title: activeCard.title,
+                              premise: activeCard.premise,
+                              steps: activeCard.steps.filter((s) => s.trim()),
+                            },
+                            (_latestCard, res) => (res.text ? { conclusion: res.text } : null),
+                            'AI 总结结论失败'
+                          );
                         }}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 disabled:opacity-50 border border-blue-200 rounded-md transition-colors whitespace-nowrap"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#1b365d] bg-[#eff6ff] hover:bg-[#1b365d] hover:text-white disabled:opacity-50 border border-[#1b365d]/30 rounded-[4px] transition-colors whitespace-nowrap"
                       >
                         {aiBusyField === 'conclusion' ? (
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -594,7 +828,7 @@ export function LogicLibraryView() {
                       </button>
                     </div>
                     {aiError?.field === 'conclusion' && (
-                      <p className="mb-1.5 text-xs text-red-700">{aiError.message}</p>
+                      <p className="mb-1.5 text-xs text-[#be123c]">{aiError.message}</p>
                     )}
                     <BracketAutocompleteTextarea
                       value={activeCard.conclusion}
@@ -606,8 +840,8 @@ export function LogicLibraryView() {
 
                   {/* Referenced Concepts quick jump */}
                   {referencedTerms.length > 0 && (
-                    <div className="pt-4 border-t border-slate-100 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs">
-                      <span className="text-slate-500">本题关联的库内概念：</span>
+                    <div className="pt-4 border-t border-[#e2e8f0] flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-xs">
+                      <span className="text-[#44474e]">关联概念：</span>
                       {referencedTerms.map((term) => {
                         const isDefined = Boolean(dagReport.termToNodeId[term]);
                         return (
@@ -615,13 +849,14 @@ export function LogicLibraryView() {
                             key={term}
                             type="button"
                             onClick={() => jumpToConcept(term)}
-                            className={`inline-flex items-center gap-0.5 hover:underline font-medium ${
-                              isDefined ? 'text-blue-700' : 'text-red-700'
+                            className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-[4px] font-mono text-[11px] hover:underline ${
+                              isDefined
+                                ? 'bg-[#eff6ff] text-[#1b365d] border border-[#1b365d]/20'
+                                : 'bg-[#fff1f2] text-[#be123c] border border-dashed border-[#be123c]'
                             }`}
                           >
                             <span>
-                              {term}
-                              {!isDefined ? '（红链）' : ''}
+                              [[{term}]]{!isDefined ? '（红链）' : ''}
                             </span>
                             <ArrowUpRight className="w-3 h-3" />
                           </button>
@@ -631,13 +866,13 @@ export function LogicLibraryView() {
                   )}
 
                   {/* Delete */}
-                  <div className="pt-4 border-t border-slate-100 flex items-center justify-between">
-                    <span className="text-xs font-mono text-slate-400">ID: {activeCard.id}</span>
+                  <div className="pt-4 border-t border-[#e2e8f0] flex items-center justify-between gap-2">
+                    <span className="text-xs font-mono text-[#44474e]">ID: {activeCard.id}</span>
                     {!confirmDelete ? (
                       <button
                         type="button"
                         onClick={() => setConfirmDelete(true)}
-                        className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-red-700"
+                        className="inline-flex items-center gap-1 text-xs font-medium text-[#44474e] hover:text-[#be123c]"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                         <span>删除此推理卡片</span>
@@ -647,14 +882,14 @@ export function LogicLibraryView() {
                         <button
                           type="button"
                           onClick={() => setConfirmDelete(false)}
-                          className="text-xs text-slate-500 hover:text-slate-800"
+                          className="text-xs text-[#44474e] hover:text-[#111c2d]"
                         >
                           取消
                         </button>
                         <button
                           type="button"
                           onClick={() => deleteLogicCard(activeCard.id)}
-                          className="px-2.5 py-1 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-md"
+                          className="px-2.5 py-1 text-xs font-medium text-white bg-[#be123c] hover:bg-[#ba1a1a] rounded-[4px]"
                         >
                           确认删除
                         </button>

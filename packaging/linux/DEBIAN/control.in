@@ -1,0 +1,13 @@
+Package: worldtree-desktop
+Version: @VERSION@
+Architecture: @ARCH@
+Section: science
+Priority: optional
+Maintainer: WorldTree Contributors <maintainers@worldtree.org>
+Installed-Size: @INSTALLED_SIZE@
+Depends: libc6 (>= 2.34), libgcc-s1, libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libvulkan1, libfontconfig1, libfreetype6
+Homepage: https://github.com/simple-calcate/WorldTree
+Description: WorldTree local-first concept dependency DAG and logic corpus workbench
+ Native GPUI desktop workbench and standalone CLI (worldtree-cli) for
+ editing, validating acyclic concept dependency graphs, and exporting
+ JSONL reasoning corpora.

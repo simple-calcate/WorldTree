@@ -1,10 +1,38 @@
 @import "tailwindcss";
 @import "@xyflow/react/dist/style.css";
 
+@theme {
+  --color-canvas: #f8f6f0;
+  --color-canvas-dot: #e2e8f0;
+  --color-surface: #f9f9ff;
+  --color-panel: #ffffff;
+  --color-border-hairline: #cbd5e1;
+  --color-border-subtle: #e2e8f0;
+  --color-primary: #1b365d;
+  --color-primary-deep: #002046;
+  --color-primary-tint: #eff6ff;
+  --color-anchor: #134e4a;
+  --color-anchor-soft: #316763;
+  --color-anchor-tint: #f0fdf4;
+  --color-crimson: #be123c;
+  --color-crimson-bright: #ba1a1a;
+  --color-crimson-tint: #fff1f2;
+  --color-ink: #111c2d;
+  --color-ink-muted: #44474e;
+
+  --font-display: "Newsreader", "Noto Serif SC", "Songti SC", "SimSun", Georgia, serif;
+  --font-sans: "Inter", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --radius-sm: 0.25rem;
+  --radius-md: 0.25rem;
+  --radius-lg: 0.5rem;
+}
+
 @layer base {
   :root {
-    --font-display: "Plus Jakarta Sans", "Noto Sans SC", -apple-system, BlinkMacSystemFont, sans-serif;
-    --font-sans: "DM Sans", "Noto Sans SC", -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-display: "Newsreader", "Noto Serif SC", "Songti SC", "SimSun", Georgia, serif;
+    --font-sans: "Inter", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
     --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   }
 
@@ -12,9 +40,17 @@
   body,
   #root {
     height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow-x: hidden;
     font-family: var(--font-sans);
-    background-color: #f8fafc;
-    color: #0f172a;
+    background-color: #f9f9ff;
+    color: #111c2d;
+  }
+
+  body {
+    overscroll-behavior: none;
   }
 
   h1,
@@ -35,30 +71,44 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* React Flow clean architectural controls */
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.bg-archival-grid {
+  background-color: #f8f6f0;
+  background-image: radial-gradient(#cbd5e1 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+/* React Flow clean archival controls */
 .react-flow__controls {
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
-  border: 1px solid #e2e8f0;
-  border-radius: 8px;
+  box-shadow: none;
+  border: 1px solid #cbd5e1;
+  border-radius: 4px;
   overflow: hidden;
 }
 
 .react-flow__controls-button {
   background: #ffffff;
-  border-bottom: 1px solid #f1f5f9;
-  color: #334155;
+  border-bottom: 1px solid #e2e8f0;
+  color: #111c2d;
   width: 32px;
   height: 32px;
 }
 
 .react-flow__controls-button:hover {
-  background: #f8fafc;
-  color: #0f172a;
+  background: #f9f9ff;
+  color: #002046;
 }
 
 .react-flow__minimap {
-  border: 1px solid #e2e8f0;
-  border-radius: 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 4px;
   background: #ffffff;
 }
 

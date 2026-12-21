@@ -3,10 +3,17 @@ name: Corpus DAG & Format CI
 on:
   pull_request:
     paths:
-      - 'seed-corpus/concepts/**'
-      - 'seed-corpus/logic/**'
       - 'concepts/**'
       - 'logic/**'
+      - 'seed-corpus/**'
+      - 'crates/worldtree-core/**'
+      - 'crates/worldtree-cli/**'
+      - '.github/workflows/corpus-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
 
 jobs:
   validate-corpus:
@@ -15,13 +22,149 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build worldtree-cli
+        run: cargo build --release --locked -p worldtree-cli
+
+      - name: Validate Corpus DAG & Card Format
+        id: validate
+        run: |
+          set +e
+          ./target/release/worldtree-cli validate --root . > validation-summary.txt 2> validation-errors.txt
+          VALIDATE_EXIT=$?
+          ./target/release/worldtree-cli validate --root . --json > validation-report.json
+          JSON_EXIT=$?
+          ./target/release/worldtree-cli stats --root . --json > corpus-stats.json
+          STATS_EXIT=$?
+          set -e
+
+          cat validation-summary.txt
+          if [ -s validation-errors.txt ]; then
+            cat validation-errors.txt >&2
+          fi
+
+          if [ "$VALIDATE_EXIT" -ne 0 ]; then
+            echo "validate_exit=$VALIDATE_EXIT" >> "$GITHUB_OUTPUT"
+          elif [ "$JSON_EXIT" -ne 0 ]; then
+            echo "validate_exit=$JSON_EXIT" >> "$GITHUB_OUTPUT"
+          else
+            echo "validate_exit=$STATS_EXIT" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Format & Post PR Validation Report
+        if: always() && github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/github-script@v7
         with:
-          node-version: '22'
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- worldtree-corpus-ci-report -->';
 
-      - name: Install dependencies
-        run: npm ci
+            let report = null;
+            let stats = null;
+            try {
+              report = JSON.parse(fs.readFileSync('validation-report.json', 'utf8'));
+            } catch (_) {}
+            try {
+              stats = JSON.parse(fs.readFileSync('corpus-stats.json', 'utf8'));
+            } catch (_) {}
 
-      - name: Verify Concept DAG Acyclicity & Card Format
-        run: npx tsx scripts/validate-corpus.ts
+            const summaryText = fs.existsSync('validation-summary.txt')
+              ? fs.readFileSync('validation-summary.txt', 'utf8').trim()
+              : '';
+            const errorsText = fs.existsSync('validation-errors.txt')
+              ? fs.readFileSync('validation-errors.txt', 'utf8').trim()
+              : '';
+
+            const passed = '${{ steps.validate.outputs.validate_exit }}' === '0' && report && report.ok === true;
+            const statusBadge = passed ? 'PASS ✅' : 'FAIL ❌';
+
+            const lines = [
+              marker,
+              `## WorldTree Corpus CI Validation: ${statusBadge}`,
+              '',
+            ];
+
+            if (report && stats) {
+              const cycles = (report.dag && report.dag.cycles) ? report.dag.cycles : [];
+              const issues = (report.validation && report.validation.issues) ? report.validation.issues : [];
+              const errCount = report.validation ? report.validation.errorCount : 0;
+              const warnCount = report.validation ? report.validation.warningCount : 0;
+              const redLinks = (report.dag && report.dag.redLinks) ? report.dag.redLinks : [];
+
+              lines.push('| Metric | Value |');
+              lines.push('| --- | --- |');
+              lines.push(`| Concept Cards | ${stats.totalConcepts} (Anchors: ${stats.anchorCount}) |`);
+              lines.push(`| Logic Cards | ${stats.totalLogicCards} |`);
+              lines.push(`| Max Topological Depth | L${stats.maxDepth} |`);
+              lines.push(`| Unresolved Red-Links | ${redLinks.length} |`);
+              lines.push(`| Detected Cycles | ${cycles.length} |`);
+              lines.push(`| Blocking Errors / Style Warnings | ${errCount} / ${warnCount} |`);
+              lines.push(`| Exportable Samples | ${stats.mergedSamples} (~${stats.estimatedTokens} tokens) |`);
+              lines.push('');
+
+              if (cycles.length > 0) {
+                lines.push('### Detected Dependency Cycles');
+                for (const c of cycles) {
+                  lines.push(`- \`${c.pathDisplay || c.path?.join(' -> ') || 'cycle'}\``);
+                }
+                lines.push('');
+              }
+
+              const blocking = issues.filter(i => i.severity === 'error');
+              if (blocking.length > 0) {
+                lines.push('### Blocking Validation Errors');
+                for (const issue of blocking.slice(0, 20)) {
+                  lines.push(`- **[${issue.code}]** \`${issue.cardTitle}\`: ${issue.message}`);
+                }
+                lines.push('');
+              }
+            }
+
+            if (summaryText) {
+              lines.push('<details><summary>CLI Output</summary>\n\n```text');
+              lines.push(summaryText);
+              if (errorsText) {
+                lines.push('');
+                lines.push(errorsText);
+              }
+              lines.push('```\n\n</details>');
+            }
+
+            const body = lines.join('\n');
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner,
+              repo,
+              issue_number,
+              per_page: 100,
+            });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body,
+              });
+            }
+
+      - name: Enforce Validation Gate
+        if: steps.validate.outputs.validate_exit != '0'
+        run: |
+          echo "Corpus validation failed with exit code ${{ steps.validate.outputs.validate_exit }}." >&2
+          exit 1

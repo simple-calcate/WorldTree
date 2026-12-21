@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+
+SELF="$0"
+if command -v readlink >/dev/null 2>&1; then
+    RESOLVED="$(readlink -f "$SELF" 2>/dev/null || printf '%s' "$SELF")"
+else
+    RESOLVED="$SELF"
+fi
+HERE="$(CDPATH= cd -- "$(dirname -- "$RESOLVED")" && pwd)"
+
+export PATH="$HERE/usr/bin${PATH:+:$PATH}"
+export XDG_DATA_DIRS="$HERE/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+
+INVOKED_AS="$(basename -- "$0")"
+if [ "$INVOKED_AS" = "worldtree-cli" ]; then
+    exec "$HERE/usr/bin/worldtree-cli" "$@"
+fi
+
+if [ "${1:-}" = "--cli" ]; then
+    shift
+    exec "$HERE/usr/bin/worldtree-cli" "$@"
+fi
+
+exec "$HERE/usr/bin/worldtree-desktop" "$@"

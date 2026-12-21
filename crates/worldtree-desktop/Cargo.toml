@@ -1,0 +1,31 @@
+[package]
+name = "worldtree-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "worldtree_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "worldtree-desktop"
+path = "src/main.rs"
+
+[dependencies]
+worldtree-core = { path = "../worldtree-core" }
+serde.workspace = true
+serde_json.workspace = true
+serde_norway.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+ely-gpui-component = { git = "https://github.com/ELY-Open-Source/Ely-GPUI-Components", rev = "196d0fc156e620bb4fc8cfc2744b543d9e0665d4" }
+gpui = { package = "gpui-pre", version = "=0.3.15", default-features = false, features = ["stacker"] }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features = ["font-kit", "wayland", "x11"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+wiremock.workspace = true

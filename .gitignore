@@ -2,7 +2,23 @@ node_modules/
 build/
 dist/
 coverage/
+target/
+.worldtree/
 .DS_Store
 *.log
 .env*
 !.env.example
+
+# Packaging build & artifact outputs
+packaging/**/dist/
+packaging/**/stage/
+packaging/**/build/
+*.deb
+*.AppImage
+*.msi
+*.wixobj
+*.wixpdb
+*.zip
+*.apk
+AppDir/
+*.AppDir/

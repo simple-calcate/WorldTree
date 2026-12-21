@@ -2,13 +2,22 @@ import {
   AlertCircle,
   BookmarkPlus,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Loader2,
   RotateCcw,
   Send,
+  Settings2,
   Trash2,
 } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  getDebugServerUrl,
+  resolveAiEndpoint,
+  setDebugServerUrl,
+} from '../../api/aiFieldAssist';
+import { isTauriRuntime } from '../../bridge/tauriBridge';
 import type { DialogueBranch, DialogueType } from '../../engine/types';
 import {
   useCorpusStore,
@@ -77,8 +86,27 @@ export function AssistantChatView() {
   const [errorMsg, setErrorMsg] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState('');
+  const [mobileConfigOpen, setMobileConfigOpen] = useState(false);
+  const [debugUrl, setDebugUrl] = useState(() => getDebugServerUrl());
 
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
+  const isMountedRef = useRef(true);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const inTauri = isTauriRuntime();
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const boundConcept = useMemo(
     () => (chatConceptId ? concepts.find((c) => c.id === chatConceptId) || null : null),
@@ -135,9 +163,17 @@ export function AssistantChatView() {
 
     setErrorMsg('');
     setSavedNotice('');
+
+    let endpoint: string;
+    try {
+      endpoint = resolveAiEndpoint('/api/chat');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '当前为离线沙盒模式，未配置调试服务端地址。');
+      return;
+    }
+
     setInput('');
 
-    // Build history from existing non-empty turns before adding the new turn
     const historyPayload = chatMessages
       .filter((m) => m.text.trim().length > 0)
       .map((m) => ({
@@ -177,10 +213,15 @@ export function AssistantChatView() {
         }
       : null;
 
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     try {
-      const response = await fetch('/api/chat', {
+      const response = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           message: content,
           history: historyPayload,
@@ -190,8 +231,11 @@ export function AssistantChatView() {
         }),
       });
 
+      if (controller.signal.aborted || !isMountedRef.current) return;
+
       if (!response.ok) {
         const errData = (await response.json().catch(() => ({}))) as { error?: string };
+        if (controller.signal.aborted || !isMountedRef.current) return;
         const msg = errData.error || `请求失败（状态码 ${response.status}）`;
         setErrorMsg(msg);
         updateLastAssistantMessage('');
@@ -201,7 +245,7 @@ export function AssistantChatView() {
 
       const reader = response.body?.getReader();
       if (!reader) {
-        setErrorMsg('浏览器不支持流式读取响应，请刷新后重试。');
+        setErrorMsg('当前运行环境不支持流式读取响应，请刷新后重试。');
         setStreaming(false);
         return;
       }
@@ -212,6 +256,10 @@ export function AssistantChatView() {
 
       while (true) {
         const { value, done } = await reader.read();
+        if (controller.signal.aborted || !isMountedRef.current) {
+          void reader.cancel().catch(() => {});
+          break;
+        }
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
 
@@ -241,9 +289,15 @@ export function AssistantChatView() {
         }
       }
     } catch {
-      setErrorMsg('网络请求中断，请检查连接后重试。');
+      if (controller.signal.aborted || !isMountedRef.current) return;
+      setErrorMsg('无法连接 AI 调试服务，请确认服务已启动或继续离线编辑语料卡片。');
     } finally {
-      setStreaming(false);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      if (isMountedRef.current) {
+        setStreaming(false);
+      }
     }
   };
 
@@ -257,8 +311,15 @@ export function AssistantChatView() {
   const handleCopy = async (id: string, text: string) => {
     try {
       await navigator.clipboard.writeText(text);
+      if (!isMountedRef.current) return;
       setCopiedId(id);
-      setTimeout(() => setCopiedId(null), 1500);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        if (isMountedRef.current) setCopiedId(null);
+      }, 1500);
     } catch {
       // Ignore clipboard failure
     }
@@ -292,22 +353,51 @@ export function AssistantChatView() {
   };
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden bg-slate-50">
+    <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden bg-[#f9f9ff]">
+      {/* Mobile Compact Role & Concept Bar */}
+      <div className="lg:hidden shrink-0 bg-white border-b border-[#cbd5e1] px-3 py-2 flex items-center justify-between gap-2">
+        <div className="min-w-0 flex items-center gap-2">
+          <span className="px-1.5 py-0.5 rounded-[4px] bg-[#eff6ff] text-[#1b365d] font-mono text-[11px] font-semibold shrink-0">
+            {activeRole.label}
+          </span>
+          <span className="text-xs text-[#44474e] truncate">
+            {boundConcept ? boundConcept.title : '全库通识'}
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={() => setMobileConfigOpen((v) => !v)}
+          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#111c2d] border border-[#cbd5e1] rounded-[4px] shrink-0"
+        >
+          <Settings2 className="w-3.5 h-3.5 text-[#1b365d]" />
+          <span>配置</span>
+          {mobileConfigOpen ? (
+            <ChevronUp className="w-3.5 h-3.5" />
+          ) : (
+            <ChevronDown className="w-3.5 h-3.5" />
+          )}
+        </button>
+      </div>
+
       {/* Left Context & Role Configuration Rail */}
-      <aside className="w-full lg:w-80 xl:w-88 shrink-0 bg-white border-b lg:border-b-0 lg:border-r border-slate-200 flex flex-col overflow-y-auto max-h-60 lg:max-h-none">
-        <div className="p-4 sm:p-5 space-y-5">
-          <div>
-            <h1 className="font-display text-base font-bold text-slate-950">
+      <aside
+        className={`${
+          mobileConfigOpen ? 'flex max-h-72' : 'hidden'
+        } lg:flex w-full lg:w-80 xl:w-88 shrink-0 bg-white border-b lg:border-b-0 lg:border-r border-[#cbd5e1] flex-col overflow-y-auto lg:max-h-none`}
+      >
+        <div className="p-4 sm:p-5 space-y-4">
+          <div className="hidden lg:block">
+            <h1 className="font-display text-base font-bold text-[#111c2d]">
               多轮追问与推演助手
             </h1>
-            <p className="mt-1 text-xs text-slate-500 leading-relaxed">
+            <p className="mt-1 text-xs text-[#44474e] leading-relaxed">
               结合当前语料库概念定义展开多轮追问，对话结果可直接沉淀为概念卡片的「追问与推演」训练语料。
             </p>
           </div>
 
           {/* Concept Context Selector */}
           <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+            <label className="block text-xs font-semibold text-[#111c2d] mb-1.5">
               绑定库内概念上下文
             </label>
             <select
@@ -316,7 +406,7 @@ export function AssistantChatView() {
                 setChatConceptId(e.target.value);
                 setSavedNotice('');
               }}
-              className="w-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 focus:bg-white focus:border-blue-600 focus:outline-none"
+              className="w-full rounded-[4px] border border-[#cbd5e1] bg-[#f9f9ff] px-3 py-2 text-xs text-[#111c2d] focus:bg-white focus:border-[#1b365d] focus:outline-none"
             >
               <option value="">不绑定特定概念（全库通识辅助）</option>
               {concepts.map((c) => {
@@ -329,8 +419,8 @@ export function AssistantChatView() {
               })}
             </select>
             {boundConcept && (
-              <p className="mt-2 text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg p-2.5 leading-relaxed">
-                <span className="font-medium text-slate-800">当前定义：</span>
+              <p className="mt-2 text-xs text-[#44474e] bg-[#f9f9ff] border border-[#cbd5e1] rounded-[4px] p-2.5 leading-relaxed">
+                <span className="font-medium text-[#111c2d]">当前定义：</span>
                 {boundConcept.definition || '（待填写）'}
               </p>
             )}
@@ -338,7 +428,7 @@ export function AssistantChatView() {
 
           {/* Role / System Instruction Selector */}
           <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+            <label className="block text-xs font-semibold text-[#111c2d] mb-1.5">
               对话角色（System Instruction）
             </label>
             <div className="space-y-1.5">
@@ -348,15 +438,18 @@ export function AssistantChatView() {
                   <button
                     key={role.id}
                     type="button"
-                    onClick={() => setChatRoleId(role.id)}
-                    className={`w-full text-left px-3 py-2 rounded-lg border transition-colors ${
+                    onClick={() => {
+                      setChatRoleId(role.id);
+                      setMobileConfigOpen(false);
+                    }}
+                    className={`w-full text-left px-3 py-2 rounded-[4px] border transition-colors ${
                       selected
-                        ? 'border-blue-600 bg-blue-50/70 text-blue-950'
-                        : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-800'
+                        ? 'border-[#1b365d] bg-[#eff6ff] text-[#002046]'
+                        : 'border-[#cbd5e1] bg-white hover:bg-[#f9f9ff] text-[#111c2d]'
                     }`}
                   >
                     <div className="text-xs font-semibold">{role.label}</div>
-                    <div className="mt-0.5 text-[11px] text-slate-500 leading-snug">
+                    <div className="mt-0.5 text-[11px] text-[#44474e] leading-snug">
                       {role.desc}
                     </div>
                   </button>
@@ -367,10 +460,10 @@ export function AssistantChatView() {
 
           {/* Model Selector */}
           <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+            <label className="block text-xs font-semibold text-[#111c2d] mb-1.5">
               推理模型模式
             </label>
-            <div className="grid grid-cols-2 p-0.5 bg-slate-100 rounded-lg">
+            <div className="grid grid-cols-2 p-0.5 bg-[#f9f9ff] border border-[#cbd5e1] rounded-[4px]">
               {(
                 [
                   { id: 'gemini-4-hydrogen', label: '标准推演' },
@@ -381,19 +474,34 @@ export function AssistantChatView() {
                   key={m.id}
                   type="button"
                   onClick={() => setChatModel(m.id)}
-                  className={`py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  className={`py-1.5 text-xs font-medium rounded-[4px] transition-colors whitespace-nowrap ${
                     chatModel === m.id
-                      ? 'bg-white text-slate-950 shadow-2xs'
-                      : 'text-slate-600 hover:text-slate-900'
+                      ? 'bg-[#1b365d] text-white'
+                      : 'text-[#44474e] hover:text-[#111c2d]'
                   }`}
                 >
                   {m.label}
                 </button>
               ))}
             </div>
-            <p className="mt-1.5 text-[11px] font-mono text-slate-400">
-              {chatModel}
-            </p>
+            <p className="mt-1 text-[11px] font-mono text-[#44474e]">{chatModel}</p>
+          </div>
+
+          {/* Optional Debug Server URL (for Tauri offline / Android debugging) */}
+          <div className="pt-2 border-t border-[#e2e8f0]">
+            <label className="block text-xs font-semibold text-[#111c2d] mb-1">
+              AI 调试服务端地址（可选）
+            </label>
+            <input
+              type="text"
+              value={debugUrl}
+              onChange={(e) => {
+                setDebugUrl(e.target.value);
+                setDebugServerUrl(e.target.value);
+              }}
+              placeholder={inTauri ? '例如 http://127.0.0.1:3000' : '留空使用当前同源 /api 服务'}
+              className="w-full rounded-[4px] border border-[#cbd5e1] px-2.5 py-1.5 text-xs font-mono text-[#111c2d] focus:border-[#1b365d] focus:outline-none"
+            />
           </div>
         </div>
       </aside>
@@ -401,30 +509,30 @@ export function AssistantChatView() {
       {/* Right Scrollable Multi-turn Chat Workspace */}
       <main className="flex-1 min-h-0 flex flex-col bg-white overflow-hidden">
         {/* Thread Top Strip */}
-        <div className="px-4 sm:px-6 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
-          <div className="flex items-center gap-2 text-xs text-slate-600 min-w-0">
-            <span className="font-semibold text-slate-900 whitespace-nowrap">
+        <div className="px-3.5 sm:px-6 py-2.5 border-b border-[#cbd5e1] flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2 text-xs text-[#44474e] min-w-0">
+            <span className="font-semibold text-[#111c2d] whitespace-nowrap">
               {activeRole.label}
             </span>
             <span aria-hidden="true">·</span>
             <span className="truncate">
-              {boundConcept ? `当前主题：${boundConcept.title}` : '全库通识模式'}
+              {boundConcept ? `主题：${boundConcept.title}` : '全库通识模式'}
             </span>
             <span aria-hidden="true">·</span>
-            <span className="tabular-nums whitespace-nowrap">
-              {Math.floor(completedTurns.length / 2)} 轮对话
+            <span className="font-mono tabular-nums whitespace-nowrap">
+              {Math.floor(completedTurns.length / 2)} 轮
             </span>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             {canSaveToConcept && (
               <button
                 type="button"
                 onClick={handleSaveAsDialogueBranch}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg transition-colors whitespace-nowrap"
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#002046] bg-[#eff6ff] hover:bg-[#1b365d] hover:text-white border border-[#1b365d]/30 rounded-[4px] transition-colors whitespace-nowrap"
               >
                 <BookmarkPlus className="w-3.5 h-3.5" />
-                <span>写入「{boundConcept?.title}」追问分支</span>
+                <span>写入「{boundConcept?.title}」分支</span>
               </button>
             )}
             {chatMessages.length > 0 && (
@@ -436,18 +544,25 @@ export function AssistantChatView() {
                   setSavedNotice('');
                 }}
                 disabled={streaming}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-red-700 hover:bg-slate-100 disabled:opacity-40 rounded-lg transition-colors whitespace-nowrap"
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#44474e] hover:text-[#be123c] hover:bg-[#fff1f2] disabled:opacity-40 rounded-[4px] transition-colors whitespace-nowrap"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                <span>清空会话</span>
+                <span>清空</span>
               </button>
             )}
           </div>
         </div>
 
+        {/* Tauri offline hint if unconfigured */}
+        {inTauri && !debugUrl.trim() && (
+          <div className="px-4 py-2 bg-[#eff6ff] border-b border-[#1b365d]/20 text-xs text-[#002046] shrink-0">
+            当前为本地离线沙盒模式：核心图谱、编辑、防环校验、JSONL 导出与 Git PR 提交均离线/直连可用；若需启用 AI 对话，可在配置栏填写本地 Express 调试服务地址。
+          </div>
+        )}
+
         {/* Saved Feedback */}
         {savedNotice && (
-          <div className="px-4 sm:px-6 py-2 bg-emerald-50 border-b border-emerald-200 flex items-center justify-between gap-3 text-xs text-emerald-900 shrink-0">
+          <div className="px-4 sm:px-6 py-2 bg-[#f0fdf4] border-b border-[#134e4a]/30 flex flex-wrap items-center justify-between gap-2 text-xs text-[#134e4a] shrink-0">
             <span>{savedNotice}</span>
             {boundConcept && (
               <button
@@ -456,7 +571,7 @@ export function AssistantChatView() {
                   selectNode(boundConcept.id, true);
                   setActiveTab('graph');
                 }}
-                className="font-semibold text-emerald-800 hover:underline whitespace-nowrap"
+                className="font-semibold text-[#134e4a] hover:underline whitespace-nowrap"
               >
                 前往卡片编辑器查看
               </button>
@@ -465,26 +580,26 @@ export function AssistantChatView() {
         )}
 
         {/* Scrollable Message Thread */}
-        <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5">
+        <div className="flex-1 overflow-y-auto px-3.5 sm:px-6 py-4">
           {chatMessages.length === 0 ? (
-            <div className="max-w-2xl mx-auto py-8 sm:py-12 space-y-6">
+            <div className="max-w-2xl mx-auto py-4 sm:py-10 space-y-5">
               <div>
-                <h2 className="font-display text-lg font-bold text-slate-950">
+                <h2 className="font-display text-lg font-bold text-[#111c2d]">
                   开始围绕概念展开严谨追问
                 </h2>
-                <p className="mt-1 text-sm text-slate-600 leading-relaxed">
+                <p className="mt-1 text-xs sm:text-sm text-[#44474e] leading-relaxed">
                   当前角色为「{activeRole.label}」：{activeRole.desc}。你可以直接输入问题，或点击下方示范追问发起第一轮对话。
                 </p>
               </div>
 
-              <div className="space-y-2.5">
-                <div className="text-xs font-semibold text-slate-500">建议开场追问</div>
+              <div className="space-y-2">
+                <div className="text-xs font-semibold text-[#44474e]">建议开场追问</div>
                 {starterPrompts.map((prompt, idx) => (
                   <button
                     key={idx}
                     type="button"
                     onClick={() => sendMessage(prompt)}
-                    className="w-full text-left px-4 py-3 rounded-lg border border-slate-200 bg-slate-50/60 hover:bg-white hover:border-blue-400 text-sm text-slate-800 transition-colors leading-relaxed"
+                    className="w-full text-left px-3.5 py-2.5 rounded-[4px] border border-[#cbd5e1] bg-[#f9f9ff] hover:bg-[#eff6ff] hover:border-[#1b365d] text-xs sm:text-sm text-[#111c2d] transition-colors leading-relaxed"
                   >
                     {prompt}
                   </button>
@@ -492,7 +607,7 @@ export function AssistantChatView() {
               </div>
             </div>
           ) : (
-            <div className="max-w-3xl mx-auto space-y-5">
+            <div className="max-w-3xl mx-auto space-y-4">
               {chatMessages.map((msg, idx) => {
                 const isUser = msg.role === 'user';
                 const isLastEmptyAssistant =
@@ -503,7 +618,7 @@ export function AssistantChatView() {
                     key={msg.id}
                     className={`flex flex-col ${isUser ? 'items-end' : 'items-start'}`}
                   >
-                    <div className="mb-1 flex items-center gap-2 text-[11px] text-slate-500">
+                    <div className="mb-1 flex items-center gap-2 text-[11px] text-[#44474e]">
                       <span className="font-medium">
                         {isUser ? '协作者 (U)' : `${activeRole.label} (A)`}
                       </span>
@@ -511,11 +626,11 @@ export function AssistantChatView() {
                         <button
                           type="button"
                           onClick={() => handleCopy(msg.id, msg.text)}
-                          className="inline-flex items-center gap-1 text-slate-400 hover:text-slate-700"
+                          className="inline-flex items-center gap-1 text-[#44474e] hover:text-[#111c2d]"
                         >
                           {copiedId === msg.id ? (
                             <>
-                              <Check className="w-3 h-3 text-emerald-600" />
+                              <Check className="w-3 h-3 text-[#134e4a]" />
                               <span>已复制</span>
                             </>
                           ) : (
@@ -529,15 +644,15 @@ export function AssistantChatView() {
                     </div>
 
                     <div
-                      className={`max-w-[90%] sm:max-w-[82%] rounded-xl px-4 py-3 text-sm leading-relaxed whitespace-pre-wrap break-words ${
+                      className={`max-w-[92%] sm:max-w-[82%] rounded-[4px] px-3.5 py-2.5 text-sm leading-relaxed whitespace-pre-wrap break-words ${
                         isUser
-                          ? 'bg-blue-700 text-white'
-                          : 'bg-slate-50 border border-slate-200 text-slate-900'
+                          ? 'bg-[#1b365d] text-white'
+                          : 'bg-[#f9f9ff] border border-[#cbd5e1] text-[#111c2d]'
                       }`}
                     >
                       {isLastEmptyAssistant ? (
-                        <span className="inline-flex items-center gap-2 text-xs text-slate-500">
-                          <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600" />
+                        <span className="inline-flex items-center gap-2 text-xs text-[#44474e]">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1b365d]" />
                           <span>正在推演回复...</span>
                         </span>
                       ) : (
@@ -549,8 +664,8 @@ export function AssistantChatView() {
               })}
 
               {errorMsg && (
-                <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 flex items-start gap-2.5 text-xs text-red-900">
-                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <div className="rounded-[4px] border border-[#be123c] bg-[#fff1f2] px-3.5 py-2.5 flex items-start gap-2 text-xs text-[#be123c]">
+                  <AlertCircle className="w-4 h-4 text-[#ba1a1a] shrink-0 mt-0.5" />
                   <div className="space-y-1">
                     <p className="font-medium">{errorMsg}</p>
                     <button
@@ -561,7 +676,7 @@ export function AssistantChatView() {
                           .find((m) => m.role === 'user');
                         if (lastUser) sendMessage(lastUser.text);
                       }}
-                      className="inline-flex items-center gap-1 text-red-700 hover:underline font-medium"
+                      className="inline-flex items-center gap-1 text-[#be123c] hover:underline font-medium"
                     >
                       <RotateCcw className="w-3 h-3" />
                       <span>重试上一条提问</span>
@@ -576,21 +691,21 @@ export function AssistantChatView() {
         </div>
 
         {/* Composer */}
-        <div className="p-3 sm:px-6 sm:py-4 border-t border-slate-200 bg-white shrink-0">
-          <div className="max-w-3xl mx-auto flex items-end gap-2.5">
+        <div className="p-3 sm:px-6 sm:py-3.5 border-t border-[#cbd5e1] bg-white shrink-0">
+          <div className="max-w-3xl mx-auto flex items-end gap-2">
             <textarea
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={handleKeyDown}
               rows={2}
               placeholder="输入追问内容、边界反例或待拆解概念（Enter 发送，Shift+Enter 换行）..."
-              className="flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:bg-white focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-100 resize-none leading-relaxed"
+              className="flex-1 rounded-[4px] border border-[#cbd5e1] bg-[#f9f9ff] px-3 py-2 text-sm text-[#111c2d] placeholder:text-[#44474e]/70 focus:bg-white focus:border-[#1b365d] focus:outline-none resize-none leading-relaxed"
             />
             <button
               type="button"
               onClick={() => sendMessage()}
               disabled={!input.trim() || streaming}
-              className="h-11 px-4 inline-flex items-center justify-center gap-1.5 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-300 rounded-xl transition-colors whitespace-nowrap shrink-0"
+              className="h-10 px-3.5 sm:px-4 inline-flex items-center justify-center gap-1.5 text-sm font-medium text-white bg-[#1b365d] hover:bg-[#002046] disabled:bg-[#cbd5e1] rounded-[4px] transition-colors whitespace-nowrap shrink-0"
             >
               {streaming ? (
                 <Loader2 className="w-4 h-4 animate-spin" />

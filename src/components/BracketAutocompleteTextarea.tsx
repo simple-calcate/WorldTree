@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useCorpusStore } from '../store/useCorpusStore';
 
 interface BracketAutocompleteTextareaProps {
@@ -30,9 +30,24 @@ export function BracketAutocompleteTextarea({
   const dagReport = useCorpusStore((s) => s.dagReport);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const blurTimerRef = useRef<number | null>(null);
   const [bracketStart, setBracketStart] = useState<number | null>(null);
   const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      if (blurTimerRef.current !== null) {
+        window.clearTimeout(blurTimerRef.current);
+        blurTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const allSuggestions = useMemo<SuggestionItem[]>(() => {
     const items: SuggestionItem[] = [];
@@ -97,7 +112,11 @@ export function BracketAutocompleteTextarea({
     setBracketStart(null);
     setQuery('');
 
-    requestAnimationFrame(() => {
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+    }
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
       if (textareaRef.current) {
         textareaRef.current.focus();
         textareaRef.current.setSelectionRange(nextCaret, nextCaret);
@@ -145,21 +164,27 @@ export function BracketAutocompleteTextarea({
         }
         onBlur={() => {
           // Slight delay so mouse clicks on popover register before close
-          setTimeout(() => setBracketStart(null), 150);
+          if (blurTimerRef.current !== null) {
+            window.clearTimeout(blurTimerRef.current);
+          }
+          blurTimerRef.current = window.setTimeout(() => {
+            blurTimerRef.current = null;
+            setBracketStart(null);
+          }, 150);
         }}
-        className={`w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-100 leading-relaxed resize-y ${className}`}
+        className={`w-full rounded-[4px] border border-[#cbd5e1] bg-white px-3 py-2 text-sm text-[#111c2d] placeholder:text-[#44474e]/60 focus:border-[#1b365d] focus:outline-none focus:ring-2 focus:ring-[#eff6ff] leading-relaxed resize-y ${className}`}
       />
 
       {bracketStart !== null && (
-        <div className="absolute left-0 right-0 top-full mt-1 z-40 rounded-lg border border-slate-200 bg-white shadow-lg overflow-hidden">
-          <div className="px-3 py-1.5 bg-slate-50 border-b border-slate-100 flex items-center justify-between text-xs text-slate-500">
+        <div className="absolute left-0 right-0 top-full mt-1 z-40 rounded-[8px] border border-[#cbd5e1] bg-white shadow-sm overflow-hidden">
+          <div className="px-3 py-1.5 bg-[#f9f9ff] border-b border-[#e2e8f0] flex items-center justify-between text-xs text-[#44474e]">
             <span>输入 [[ 关联库内词条（↑↓ 选择，Enter 插入）</span>
             {query.trim() && (
-              <span className="font-mono text-slate-700">筛选: {query.trim()}</span>
+              <span className="font-mono text-[#111c2d]">筛选: {query.trim()}</span>
             )}
           </div>
           {filtered.length > 0 ? (
-            <ul className="max-h-52 overflow-y-auto divide-y divide-slate-100">
+            <ul className="max-h-52 overflow-y-auto divide-y divide-[#e2e8f0]">
               {filtered.map((item, idx) => (
                 <li key={`${item.kind}_${item.term}`}>
                   <button
@@ -169,17 +194,17 @@ export function BracketAutocompleteTextarea({
                       insertSuggestion(item.term);
                     }}
                     className={`w-full px-3 py-2 text-left flex items-center justify-between gap-3 text-sm transition-colors ${
-                      idx === activeIndex ? 'bg-blue-50 text-blue-900' : 'hover:bg-slate-50 text-slate-800'
+                      idx === activeIndex ? 'bg-[#eff6ff] text-[#002046]' : 'hover:bg-[#f9f9ff] text-[#111c2d]'
                     }`}
                   >
-                    <span className="font-medium truncate">[[{item.term}]]</span>
+                    <span className="font-mono font-medium truncate">[[{item.term}]]</span>
                     <span
                       className={`text-xs shrink-0 tabular-nums ${
                         item.kind === 'redlink'
-                          ? 'text-red-600'
+                          ? 'text-[#be123c]'
                           : item.kind === 'anchor'
-                            ? 'text-emerald-700'
-                            : 'text-slate-500'
+                            ? 'text-[#134e4a]'
+                            : 'text-[#44474e]'
                       }`}
                     >
                       {item.meta}
@@ -189,7 +214,7 @@ export function BracketAutocompleteTextarea({
               ))}
             </ul>
           ) : (
-            <div className="px-3 py-2.5 text-xs text-slate-500 flex items-center justify-between gap-2">
+            <div className="px-3 py-2.5 text-xs text-[#44474e] flex items-center justify-between gap-2">
               <span>未匹配到已有词条，继续输入并以 ]] 结尾将自动创建为待定义红链。</span>
               {query.trim() && (
                 <button
@@ -198,7 +223,7 @@ export function BracketAutocompleteTextarea({
                     e.preventDefault();
                     insertSuggestion(query.trim());
                   }}
-                  className="text-blue-700 font-medium hover:underline whitespace-nowrap shrink-0"
+                  className="text-[#1b365d] font-medium hover:underline whitespace-nowrap shrink-0"
                 >
                   插入 [[{query.trim()}]]
                 </button>

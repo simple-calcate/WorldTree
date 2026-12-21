@@ -1,0 +1,122 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <?ifndef Version?>
+    <?define Version = "0.1.0"?>
+  <?endif?>
+  <?ifndef BinDir?>
+    <?define BinDir = "..\..\target\release"?>
+  <?endif?>
+  <?ifndef RepoRoot?>
+    <?define RepoRoot = "..\.."?>
+  <?endif?>
+
+  <Package
+    Name="WorldTree"
+    Manufacturer="WorldTree Contributors"
+    Version="$(var.Version)"
+    UpgradeCode="8b7d4d9a-3f5c-4b2e-9a1d-7c6e5f4a3b2c"
+    Scope="perMachine">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of WorldTree is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="WorldTreeIcon" SourceFile="$(var.RepoRoot)\src-tauri\icons\icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="WorldTreeIcon" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="WorldTree">
+        <Component Id="DesktopBinary" Guid="4f6c2e8a-9b14-4d3a-8c5f-1a2b3c4d5e6f">
+          <File
+            Id="WorldTreeDesktopExe"
+            Source="$(var.BinDir)\worldtree-desktop.exe"
+            KeyPath="yes" />
+        </Component>
+
+        <Component Id="CliBinary" Guid="5a7d3f9b-0c25-4e4b-9d60-2b3c4d5e6f70">
+          <File
+            Id="WorldTreeCliExe"
+            Source="$(var.BinDir)\worldtree-cli.exe"
+            KeyPath="yes" />
+        </Component>
+
+        <Component Id="AppIconAsset" Guid="6b8e40ac-1d36-4f5c-ae71-3c4d5e6f7081">
+          <File
+            Id="WorldTreeIconFile"
+            Source="$(var.RepoRoot)\src-tauri\icons\icon.ico"
+            KeyPath="yes" />
+        </Component>
+
+        <Directory Id="SeedCorpusDir" Name="seed-corpus">
+          <Directory Id="SeedConceptsDir" Name="concepts" />
+          <Directory Id="SeedLogicDir" Name="logic" />
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <ComponentGroup Id="SeedCorpusComponents">
+      <Component Id="SeedConceptBoundary" Directory="SeedConceptsDir" Guid="*">
+        <File Id="SeedConceptBoundaryMd" Source="$(var.RepoRoot)\seed-corpus\concepts\boundary.md" KeyPath="yes" />
+      </Component>
+      <Component Id="SeedConceptChange" Directory="SeedConceptsDir" Guid="*">
+        <File Id="SeedConceptChangeMd" Source="$(var.RepoRoot)\seed-corpus\concepts\change.md" KeyPath="yes" />
+      </Component>
+      <Component Id="SeedConceptEnvironment" Directory="SeedConceptsDir" Guid="*">
+        <File Id="SeedConceptEnvironmentMd" Source="$(var.RepoRoot)\seed-corpus\concepts\environment.md" KeyPath="yes" />
+      </Component>
+      <Component Id="SeedConceptExperience" Directory="SeedConceptsDir" Guid="*">
+        <File Id="SeedConceptExperienceMd" Source="$(var.RepoRoot)\seed-corpus\concepts\experience.md" KeyPath="yes" />
+      </Component>
+      <Component Id="SeedConceptKnowledge" Directory="SeedConceptsDir" Guid="*">
+        <File Id="SeedConceptKnowledgeMd" Source="$(var.RepoRoot)\seed-corpus\concepts\knowledge.md" KeyPath="yes" />
+      </Component>
+      <Component Id="SeedConceptPerson" Directory="SeedConceptsDir" Guid="*">
+        <File Id="SeedConceptPersonMd" Source="$(var.RepoRoot)\seed-corpus\concepts\person.md" KeyPath="yes" />
+      </Component>
+      <Component Id="SeedConceptStability" Directory="SeedConceptsDir" Guid="*">
+        <File Id="SeedConceptStabilityMd" Source="$(var.RepoRoot)\seed-corpus\concepts\stability.md" KeyPath="yes" />
+      </Component>
+      <Component Id="SeedConceptUtilization" Directory="SeedConceptsDir" Guid="*">
+        <File Id="SeedConceptUtilizationMd" Source="$(var.RepoRoot)\seed-corpus\concepts\utilization.md" KeyPath="yes" />
+      </Component>
+      <Component Id="SeedLogicCausalControlVariable" Directory="SeedLogicDir" Guid="*">
+        <File Id="SeedLogicCausalControlVariableMd" Source="$(var.RepoRoot)\seed-corpus\logic\logic_causal_control_variable.md" KeyPath="yes" />
+      </Component>
+      <Component Id="SeedLogicCircularDefinitionFallacy" Directory="SeedLogicDir" Guid="*">
+        <File Id="SeedLogicCircularDefinitionFallacyMd" Source="$(var.RepoRoot)\seed-corpus\logic\logic_circular_definition_fallacy.md" KeyPath="yes" />
+      </Component>
+      <Component Id="SeedLogicKnowledgeDesert" Directory="SeedLogicDir" Guid="*">
+        <File Id="SeedLogicKnowledgeDesertMd" Source="$(var.RepoRoot)\seed-corpus\logic\logic_knowledge_desert.md" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="WorldTree">
+        <Component Id="StartMenuShortcut" Guid="7c9f51bd-2e47-406d-bf82-4d5e6f708192">
+          <Shortcut
+            Id="WorldTreeStartMenuShortcut"
+            Name="WorldTree"
+            Description="Concept Dependency Graph &amp; Logic Reasoning Corpus Workbench"
+            Target="[INSTALLFOLDER]worldtree-desktop.exe"
+            WorkingDirectory="INSTALLFOLDER"
+            Icon="WorldTreeIcon" />
+          <RemoveFolder Id="RemoveApplicationProgramsFolder" On="uninstall" />
+          <RegistryValue
+            Root="HKCU"
+            Key="Software\WorldTree\KnowledgeMap"
+            Name="installed"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="ProductFeature" Title="WorldTree" Level="1">
+      <ComponentRef Id="DesktopBinary" />
+      <ComponentRef Id="CliBinary" />
+      <ComponentRef Id="AppIconAsset" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <ComponentGroupRef Id="SeedCorpusComponents" />
+    </Feature>
+  </Package>
+</Wix>

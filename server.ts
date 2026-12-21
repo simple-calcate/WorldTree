@@ -4,11 +4,72 @@ import express from 'express';
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
+import { pathToFileURL } from 'url';
 import { createServer as createViteServer } from 'vite';
 
-const PORT = 3000;
-const app = express();
+const PORT = Number(process.env.PORT || 3000);
+const UPSTREAM_FETCH_TIMEOUT_MS = Number(process.env.WORLDTREE_UPSTREAM_TIMEOUT_MS || 20_000);
+export const app = express();
 app.use(express.json({ limit: '10mb' }));
+
+class UpstreamResponseError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'UpstreamResponseError';
+    this.status = status;
+  }
+}
+
+function upstreamSignal(timeoutMs = UPSTREAM_FETCH_TIMEOUT_MS): AbortSignal {
+  return AbortSignal.timeout(timeoutMs);
+}
+
+function redactSensitive(text: string): string {
+  return text.replace(/([?&]access_token=)[^&\s"']+/gi, '$1***');
+}
+
+function formatCatchError(err: unknown, networkFallback: string): { status: number; message: string } {
+  if (err instanceof UpstreamResponseError) {
+    return { status: err.status, message: err.message };
+  }
+  if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+    return { status: 504, message: '请求上游服务超时，请检查网络连接后重试。' };
+  }
+  return { status: 502, message: networkFallback };
+}
+
+async function parseUpstreamJson<T>(
+  response: globalThis.Response,
+  platform: string,
+  contextLabel: string
+): Promise<T> {
+  const rawText = await response.text();
+  if (!rawText.trim()) {
+    if (!response.ok) {
+      throw new UpstreamResponseError(
+        response.status || 502,
+        translateHttpError(response.status || 502, platform, contextLabel)
+      );
+    }
+    return {} as T;
+  }
+  try {
+    return JSON.parse(rawText) as T;
+  } catch {
+    const preview = redactSensitive(rawText.replace(/\s+/g, ' ').trim().slice(0, 140));
+    if (!response.ok) {
+      throw new UpstreamResponseError(
+        response.status || 502,
+        translateHttpError(response.status || 502, platform, preview || '上游返回非 JSON 响应')
+      );
+    }
+    throw new UpstreamResponseError(
+      502,
+      `${contextLabel}：上游服务返回了无法解析的非 JSON 响应。`
+    );
+  }
+}
 
 function readMarkdownDir(dirPath: string): Array<{ id: string; filename: string; content: string }> {
   if (!fs.existsSync(dirPath)) return [];
@@ -23,8 +84,54 @@ function readMarkdownDir(dirPath: string): Array<{ id: string; filename: string;
     }));
 }
 
-function getApiBase(platform: string): string {
+function getApiBase(platform: string, apiBaseUrl?: string): string {
+  if (apiBaseUrl && apiBaseUrl.trim()) {
+    return apiBaseUrl.trim().replace(/\/+$/, '');
+  }
   return platform === 'gitee' ? 'https://gitee.com/api/v5' : 'https://api.github.com';
+}
+
+function getOAuthBase(platform: string, oauthBaseUrl?: string): string {
+  if (oauthBaseUrl && oauthBaseUrl.trim()) {
+    return oauthBaseUrl.trim().replace(/\/+$/, '');
+  }
+  return platform === 'gitee' ? 'https://gitee.com' : 'https://github.com';
+}
+
+function encodeSegment(seg: string): string {
+  return encodeURIComponent(seg);
+}
+
+function encodeRepoPath(repoPath: string): string {
+  return repoPath
+    .replace(/^\/+|\/+$/g, '')
+    .split('/')
+    .filter(Boolean)
+    .map((s) => encodeURIComponent(s))
+    .join('/');
+}
+
+async function waitForForkReady(
+  apiBase: string,
+  forkOwner: string,
+  repo: string,
+  headers: Record<string, string>,
+  maxAttempts = 8,
+  intervalMs = 600
+): Promise<boolean> {
+  const checkUrl = `${apiBase}/repos/${encodeSegment(forkOwner)}/${encodeSegment(repo)}`;
+  for (let i = 0; i < maxAttempts; i++) {
+    try {
+      const checkRes = await fetch(checkUrl, { headers, signal: upstreamSignal() });
+      if (checkRes.ok) return true;
+    } catch {
+      // Retry until ready
+    }
+    if (i < maxAttempts - 1) {
+      await new Promise((r) => setTimeout(r, intervalMs));
+    }
+  }
+  return false;
 }
 
 function buildAuthHeaders(platform: string, token?: string): Record<string, string> {
@@ -65,7 +172,7 @@ app.get('/api/corpus/seed', (_req, res) => {
 
 // 2. GitHub OAuth Device Flow: Request 8-character pairing code (CORS-free proxy)
 app.post('/api/github/device-code', async (req, res) => {
-  const { clientId } = req.body as { clientId?: string };
+  const { clientId, oauthBaseUrl } = req.body as { clientId?: string; oauthBaseUrl?: string };
   if (!clientId || !clientId.trim()) {
     return res.status(400).json({
       error: '请先填写 GitHub OAuth App 的 Client ID，或直接使用下方 Personal Access Token 授权。',
@@ -73,7 +180,8 @@ app.post('/api/github/device-code', async (req, res) => {
   }
 
   try {
-    const response = await fetch('https://github.com/login/device/code', {
+    const oauthBase = getOAuthBase('github', oauthBaseUrl);
+    const response = await fetch(`${oauthBase}/login/device/code`, {
       method: 'POST',
       headers: {
         Accept: 'application/json',
@@ -83,9 +191,14 @@ app.post('/api/github/device-code', async (req, res) => {
         client_id: clientId.trim(),
         scope: 'public_repo read:user',
       }),
+      signal: upstreamSignal(),
     });
 
-    const data = (await response.json()) as Record<string, unknown>;
+    const data = await parseUpstreamJson<Record<string, unknown>>(
+      response,
+      'github',
+      '获取 GitHub 设备配对码失败'
+    );
     if (!response.ok || data.error) {
       return res.status(400).json({
         error: `获取 GitHub 设备配对码失败：${String(data.error_description || data.error || '请检查 Client ID 是否已开启 Device Flow')}`,
@@ -94,22 +207,30 @@ app.post('/api/github/device-code', async (req, res) => {
 
     res.json(data);
   } catch (err) {
-    res.status(502).json({
-      error: '无法连接 GitHub 授权服务器，请检查网络连接。',
-      detail: err instanceof Error ? err.message : String(err),
+    const mapped = formatCatchError(err, '无法连接 GitHub 授权服务器，请检查网络连接。');
+    res.status(mapped.status).json({
+      error: mapped.message,
+      detail: err instanceof Error ? redactSensitive(err.message) : redactSensitive(String(err)),
     });
   }
 });
 
 // 3. GitHub OAuth Device Flow: Poll for Access Token
 app.post('/api/github/device-token', async (req, res) => {
-  const { clientId, deviceCode } = req.body as { clientId?: string; deviceCode?: string };
+  const { clientId, deviceCode, apiBaseUrl, oauthBaseUrl } = req.body as {
+    clientId?: string;
+    deviceCode?: string;
+    apiBaseUrl?: string;
+    oauthBaseUrl?: string;
+  };
   if (!clientId || !deviceCode) {
     return res.status(400).json({ error: '缺少 Client ID 或设备配对凭证。' });
   }
 
   try {
-    const response = await fetch('https://github.com/login/oauth/access_token', {
+    const oauthBase = getOAuthBase('github', oauthBaseUrl);
+    const apiBase = getApiBase('github', apiBaseUrl);
+    const response = await fetch(`${oauthBase}/login/oauth/access_token`, {
       method: 'POST',
       headers: {
         Accept: 'application/json',
@@ -120,15 +241,23 @@ app.post('/api/github/device-token', async (req, res) => {
         device_code: deviceCode,
         grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
       }),
+      signal: upstreamSignal(),
     });
 
-    const data = (await response.json()) as Record<string, unknown>;
+    const data = await parseUpstreamJson<Record<string, unknown>>(
+      response,
+      'github',
+      '轮询 GitHub 授权状态失败'
+    );
     if (data.access_token) {
       // Fetch username so UI displays friendly login identity
-      const userRes = await fetch('https://api.github.com/user', {
+      const userRes = await fetch(`${apiBase}/user`, {
         headers: buildAuthHeaders('github', String(data.access_token)),
+        signal: upstreamSignal(),
       });
-      const user = userRes.ok ? ((await userRes.json()) as { login?: string }) : {};
+      const user = userRes.ok
+        ? await parseUpstreamJson<{ login?: string }>(userRes, 'github', '获取 GitHub 用户信息失败')
+        : {};
       return res.json({
         status: 'authorized',
         accessToken: data.access_token,
@@ -145,9 +274,95 @@ app.post('/api/github/device-token', async (req, res) => {
       error: `授权未完成：${String(data.error_description || data.error || '配对码已过期，请重新获取')}`,
     });
   } catch (err) {
-    res.status(502).json({
-      error: '轮询 GitHub 授权状态时网络异常，请稍后重试。',
-      detail: err instanceof Error ? err.message : String(err),
+    const mapped = formatCatchError(err, '轮询 GitHub 授权状态时网络异常，请稍后重试。');
+    res.status(mapped.status).json({
+      error: mapped.message,
+      detail: err instanceof Error ? redactSensitive(err.message) : redactSensitive(String(err)),
+    });
+  }
+});
+
+// 3b. Gitee OAuth2 Authorization Code Flow (Gitee v5 does not support Device Flow)
+app.post('/api/gitee/oauth-url', (req, res) => {
+  const { clientId, redirectUri, state = 'worldtree', oauthBaseUrl } = req.body as {
+    clientId?: string;
+    redirectUri?: string;
+    state?: string;
+    oauthBaseUrl?: string;
+  };
+  if (!clientId || !clientId.trim()) {
+    return res.status(400).json({
+      error: '请先填写 Gitee OAuth 应用的 Client ID，或直接使用私人令牌（Private Token）。',
+    });
+  }
+  if (!redirectUri || !redirectUri.trim()) {
+    return res.status(400).json({ error: '缺少 OAuth 回调地址 (redirectUri)。' });
+  }
+  const oauthBase = getOAuthBase('gitee', oauthBaseUrl);
+  const url = `${oauthBase}/oauth/authorize?client_id=${encodeSegment(clientId.trim())}&redirect_uri=${encodeSegment(redirectUri.trim())}&response_type=code&scope=user_info%20projects%20pull_requests&state=${encodeSegment(state)}`;
+  return res.json({ url });
+});
+
+app.post('/api/gitee/oauth-exchange', async (req, res) => {
+  const { clientId, clientSecret = '', code, redirectUri, apiBaseUrl, oauthBaseUrl } = req.body as {
+    clientId?: string;
+    clientSecret?: string;
+    code?: string;
+    redirectUri?: string;
+    apiBaseUrl?: string;
+    oauthBaseUrl?: string;
+  };
+  if (!clientId?.trim() || !code?.trim() || !redirectUri?.trim()) {
+    return res.status(400).json({ error: '缺少 Gitee Client ID、授权码或回调地址。' });
+  }
+
+  try {
+    const oauthBase = getOAuthBase('gitee', oauthBaseUrl);
+    const apiBase = getApiBase('gitee', apiBaseUrl);
+    const tokenRes = await fetch(`${oauthBase}/oauth/token`, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        grant_type: 'authorization_code',
+        code: code.trim(),
+        client_id: clientId.trim(),
+        client_secret: clientSecret.trim(),
+        redirect_uri: redirectUri.trim(),
+      }),
+      signal: upstreamSignal(),
+    });
+
+    const tokenData = await parseUpstreamJson<Record<string, unknown>>(
+      tokenRes,
+      'gitee',
+      'Gitee 授权码换取令牌失败'
+    );
+    if (!tokenRes.ok || !tokenData.access_token) {
+      return res.status(400).json({
+        error: `Gitee 授权码换取令牌失败：${String(tokenData.error_description || tokenData.message || tokenData.error || '请检查应用密钥与回调地址')}`,
+      });
+    }
+
+    const accessToken = String(tokenData.access_token);
+    const userRes = await fetch(`${apiBase}/user?access_token=${encodeURIComponent(accessToken)}`, {
+      headers: buildAuthHeaders('gitee', accessToken),
+      signal: upstreamSignal(),
+    });
+    const userJson = userRes.ok
+      ? await parseUpstreamJson<{ login?: string }>(userRes, 'gitee', '获取 Gitee 用户信息失败')
+      : {};
+    return res.json({
+      accessToken,
+      username: userJson.login || '',
+    });
+  } catch (err) {
+    const mapped = formatCatchError(err, '换取 Gitee OAuth 令牌时网络异常，请稍后重试。');
+    return res.status(mapped.status).json({
+      error: mapped.message,
+      detail: err instanceof Error ? redactSensitive(err.message) : redactSensitive(String(err)),
     });
   }
 });
@@ -162,6 +377,7 @@ app.post('/api/git/sync', async (req, res) => {
     conceptsDir = 'concepts',
     logicDir = 'logic',
     token,
+    apiBaseUrl,
   } = req.body as {
     platform?: string;
     owner?: string;
@@ -170,43 +386,53 @@ app.post('/api/git/sync', async (req, res) => {
     conceptsDir?: string;
     logicDir?: string;
     token?: string;
+    apiBaseUrl?: string;
   };
 
   if (!owner?.trim() || !repo?.trim()) {
     return res.status(400).json({ error: '请先填写远端仓库的 Owner（用户名/组织）与 Repo（仓库名）。' });
   }
 
-  const apiBase = getApiBase(platform);
+  const cleanOwner = owner.trim();
+  const cleanRepo = repo.trim();
+  const encOwner = encodeSegment(cleanOwner);
+  const encRepo = encodeSegment(cleanRepo);
+  const apiBase = getApiBase(platform, apiBaseUrl);
   const headers = buildAuthHeaders(platform, token);
 
   const fetchDirFiles = async (dir: string) => {
-    const cleanDir = dir.replace(/^\/+|\/+$/g, '');
+    const encDir = encodeRepoPath(dir);
     const url =
       platform === 'gitee'
-        ? `${apiBase}/repos/${owner}/${repo}/contents/${cleanDir}?ref=${encodeURIComponent(baseBranch)}${token ? `&access_token=${encodeURIComponent(token)}` : ''}`
-        : `${apiBase}/repos/${owner}/${repo}/contents/${cleanDir}?ref=${encodeURIComponent(baseBranch)}`;
+        ? `${apiBase}/repos/${encOwner}/${encRepo}/contents/${encDir}?ref=${encodeURIComponent(baseBranch)}${token ? `&access_token=${encodeURIComponent(token)}` : ''}`
+        : `${apiBase}/repos/${encOwner}/${encRepo}/contents/${encDir}?ref=${encodeURIComponent(baseBranch)}`;
 
-    const listRes = await fetch(url, { headers });
+    const listRes = await fetch(url, { headers, signal: upstreamSignal() });
     if (listRes.status === 404) return [];
     if (!listRes.ok) {
       const txt = await listRes.text();
-      throw new Error(translateHttpError(listRes.status, platform, txt.slice(0, 140)));
+      throw new UpstreamResponseError(
+        listRes.status,
+        translateHttpError(listRes.status, platform, redactSensitive(txt.slice(0, 140)))
+      );
     }
 
-    const items = (await listRes.json()) as Array<{
-      name: string;
-      type: string;
-      download_url?: string;
-      url?: string;
-    }>;
+    const items = await parseUpstreamJson<
+      Array<{
+        name: string;
+        type: string;
+        download_url?: string;
+        url?: string;
+      }>
+    >(listRes, platform, '读取远端目录列表失败');
 
     if (!Array.isArray(items)) return [];
     const mdItems = items.filter((item) => item.type === 'file' && item.name.endsWith('.md'));
 
     const files = await Promise.all(
       mdItems.map(async (item) => {
-        if (item.download_url) {
-          const rawRes = await fetch(item.download_url);
+        if (item.download_url && item.download_url.trim()) {
+          const rawRes = await fetch(item.download_url, { signal: upstreamSignal() });
           if (rawRes.ok) {
             return {
               id: item.name.replace(/\.md$/, ''),
@@ -215,9 +441,25 @@ app.post('/api/git/sync', async (req, res) => {
             };
           }
         }
-        const fileRes = await fetch(item.url || '', { headers });
-        if (!fileRes.ok) return null;
-        const fileJson = (await fileRes.json()) as { content?: string };
+        if (!item.url || !item.url.trim()) {
+          throw new UpstreamResponseError(
+            502,
+            `无法拉取远端文件「${item.name}」：缺少有效的 download_url 或 API 文件地址。`
+          );
+        }
+        const fileRes = await fetch(item.url, { headers, signal: upstreamSignal() });
+        if (!fileRes.ok) {
+          const errTxt = await fileRes.text().catch(() => '');
+          throw new UpstreamResponseError(
+            fileRes.status,
+            translateHttpError(fileRes.status, platform, redactSensitive(errTxt.slice(0, 120)))
+          );
+        }
+        const fileJson = await parseUpstreamJson<{ content?: string }>(
+          fileRes,
+          platform,
+          `读取远端文件「${item.name}」失败`
+        );
         const decoded = fileJson.content
           ? Buffer.from(fileJson.content.replace(/\n/g, ''), 'base64').toString('utf8')
           : '';
@@ -243,8 +485,9 @@ app.post('/api/git/sync', async (req, res) => {
       syncedAt: new Date().toISOString(),
     });
   } catch (err) {
-    res.status(400).json({
-      error: err instanceof Error ? err.message : '从远端仓库拉取快照失败，请检查仓库地址和网络。',
+    const mapped = formatCatchError(err, '从远端仓库拉取快照失败，请检查仓库地址和网络。');
+    res.status(err instanceof UpstreamResponseError ? (mapped.status >= 500 ? mapped.status : 400) : mapped.status).json({
+      error: mapped.message,
     });
   }
 });
@@ -261,6 +504,7 @@ app.post('/api/git/submit-pr', async (req, res) => {
     prBody,
     branchSlug,
     changes,
+    apiBaseUrl,
   } = req.body as {
     platform?: string;
     owner?: string;
@@ -270,6 +514,7 @@ app.post('/api/git/submit-pr', async (req, res) => {
     prTitle?: string;
     prBody?: string;
     branchSlug?: string;
+    apiBaseUrl?: string;
     changes?: Array<{
       path: string;
       action: 'added' | 'modified' | 'deleted';
@@ -287,7 +532,11 @@ app.post('/api/git/submit-pr', async (req, res) => {
     return res.status(400).json({ error: '当前没有检测到待提交的本地改动。' });
   }
 
-  const apiBase = getApiBase(platform);
+  const cleanOwner = owner.trim();
+  const cleanRepo = repo.trim();
+  const encOwner = encodeSegment(cleanOwner);
+  const encRepo = encodeSegment(cleanRepo);
+  const apiBase = getApiBase(platform, apiBaseUrl);
   const headers = {
     ...buildAuthHeaders(platform, token),
     'Content-Type': 'application/json',
@@ -301,47 +550,54 @@ app.post('/api/git/submit-pr', async (req, res) => {
       platform === 'gitee'
         ? `${apiBase}/user?access_token=${encodeURIComponent(token)}`
         : `${apiBase}/user`;
-    const userRes = await fetch(userUrl, { headers });
+    const userRes = await fetch(userUrl, { headers, signal: upstreamSignal() });
     if (!userRes.ok) {
       const txt = await userRes.text();
       return res
         .status(userRes.status)
-        .json({ error: translateHttpError(userRes.status, platform, txt.slice(0, 120)) });
+        .json({ error: translateHttpError(userRes.status, platform, redactSensitive(txt.slice(0, 120))) });
     }
-    const userJson = (await userRes.json()) as { login: string };
+    const userJson = await parseUpstreamJson<{ login: string }>(
+      userRes,
+      platform,
+      '核验账号信息失败'
+    );
     const username = userJson.login;
     stepsLog.push({ key: 'auth', label: '核验账号授权', detail: `已登录账号 @${username}` });
 
     // Step 2: Check or create Fork (unless user is already the upstream owner)
     let forkOwner = username;
-    if (username.toLowerCase() !== owner.trim().toLowerCase()) {
-      const forkCheckRes = await fetch(`${apiBase}/repos/${username}/${repo}`, { headers });
+    if (username.toLowerCase() !== cleanOwner.toLowerCase()) {
+      const encUser = encodeSegment(username);
+      const forkCheckRes = await fetch(`${apiBase}/repos/${encUser}/${encRepo}`, {
+        headers,
+        signal: upstreamSignal(),
+      });
       if (!forkCheckRes.ok) {
-        const createForkUrl =
-          platform === 'gitee'
-            ? `${apiBase}/repos/${owner}/${repo}/forks`
-            : `${apiBase}/repos/${owner}/${repo}/forks`;
+        const createForkUrl = `${apiBase}/repos/${encOwner}/${encRepo}/forks`;
         const forkRes = await fetch(createForkUrl, {
           method: 'POST',
           headers,
           body: platform === 'gitee' ? JSON.stringify({ access_token: token }) : undefined,
+          signal: upstreamSignal(),
         });
         if (!forkRes.ok) {
           const txt = await forkRes.text();
           return res
             .status(forkRes.status)
-            .json({ error: translateHttpError(forkRes.status, platform, txt.slice(0, 140)) });
+            .json({ error: translateHttpError(forkRes.status, platform, redactSensitive(txt.slice(0, 140))) });
         }
-        // Brief pause for platform to initialize fork git refs
-        await new Promise((r) => setTimeout(r, 2500));
-        stepsLog.push({ key: 'fork', label: '自动 Fork 主仓库', detail: `已创建 ${username}/${repo}` });
+        await waitForForkReady(apiBase, username, cleanRepo, headers);
+        stepsLog.push({ key: 'fork', label: '自动 Fork 主仓库', detail: `已创建 ${username}/${cleanRepo}` });
       } else {
-        stepsLog.push({ key: 'fork', label: '自动 Fork 主仓库', detail: `复用已有 Fork ${username}/${repo}` });
+        stepsLog.push({ key: 'fork', label: '自动 Fork 主仓库', detail: `复用已有 Fork ${username}/${cleanRepo}` });
       }
     } else {
-      forkOwner = owner.trim();
+      forkOwner = cleanOwner;
       stepsLog.push({ key: 'fork', label: '检查仓库归属', detail: '当前账号为主仓库所有者，直接新建贡献分支' });
     }
+
+    const encForkOwner = encodeSegment(forkOwner);
 
     // Step 3: Get upstream base branch SHA and create contrib branch
     const timestamp = new Date()
@@ -353,30 +609,35 @@ app.post('/api/git/submit-pr', async (req, res) => {
 
     if (platform === 'github') {
       const refRes = await fetch(
-        `${apiBase}/repos/${owner}/${repo}/git/ref/heads/${encodeURIComponent(baseBranch)}`,
-        { headers }
+        `${apiBase}/repos/${encOwner}/${encRepo}/git/ref/heads/${encodeRepoPath(baseBranch)}`,
+        { headers, signal: upstreamSignal() }
       );
       if (!refRes.ok) {
         const txt = await refRes.text();
         return res
           .status(refRes.status)
-          .json({ error: translateHttpError(refRes.status, platform, txt.slice(0, 140)) });
+          .json({ error: translateHttpError(refRes.status, platform, redactSensitive(txt.slice(0, 140))) });
       }
-      const refData = (await refRes.json()) as { object: { sha: string } };
+      const refData = await parseUpstreamJson<{ object: { sha: string } }>(
+        refRes,
+        platform,
+        '获取上游主干 SHA 失败'
+      );
       const baseSha = refData.object.sha;
 
-      const createBranchRes = await fetch(`${apiBase}/repos/${forkOwner}/${repo}/git/refs`, {
+      const createBranchRes = await fetch(`${apiBase}/repos/${encForkOwner}/${encRepo}/git/refs`, {
         method: 'POST',
         headers,
         body: JSON.stringify({
           ref: `refs/heads/${branchName}`,
           sha: baseSha,
         }),
+        signal: upstreamSignal(),
       });
       if (!createBranchRes.ok) {
         const txt = await createBranchRes.text();
         return res.status(createBranchRes.status).json({
-          error: translateHttpError(createBranchRes.status, platform, txt.slice(0, 140)),
+          error: translateHttpError(createBranchRes.status, platform, redactSensitive(txt.slice(0, 140))),
         });
       }
       stepsLog.push({ key: 'branch', label: '同步主干并创建分支', detail: branchName });
@@ -384,17 +645,24 @@ app.post('/api/git/submit-pr', async (req, res) => {
       // Step 4: Write changed markdown files via Contents API
       for (const ch of changes) {
         const cleanPath = ch.path.replace(/^\/+/, '');
+        const encPath = encodeRepoPath(cleanPath);
         const existingRes = await fetch(
-          `${apiBase}/repos/${forkOwner}/${repo}/contents/${cleanPath}?ref=${encodeURIComponent(branchName)}`,
-          { headers }
+          `${apiBase}/repos/${encForkOwner}/${encRepo}/contents/${encPath}?ref=${encodeURIComponent(branchName)}`,
+          { headers, signal: upstreamSignal() }
         );
         const existingSha = existingRes.ok
-          ? ((await existingRes.json()) as { sha?: string }).sha
+          ? (
+              await parseUpstreamJson<{ sha?: string }>(
+                existingRes,
+                platform,
+                '查询已有文件 SHA 失败'
+              )
+            ).sha
           : undefined;
 
         if (ch.action === 'deleted') {
           if (existingSha) {
-            const delRes = await fetch(`${apiBase}/repos/${forkOwner}/${repo}/contents/${cleanPath}`, {
+            const delRes = await fetch(`${apiBase}/repos/${encForkOwner}/${encRepo}/contents/${encPath}`, {
               method: 'DELETE',
               headers,
               body: JSON.stringify({
@@ -402,16 +670,17 @@ app.post('/api/git/submit-pr', async (req, res) => {
                 sha: existingSha,
                 branch: branchName,
               }),
+              signal: upstreamSignal(),
             });
             if (!delRes.ok) {
               const txt = await delRes.text();
               return res.status(delRes.status).json({
-                error: translateHttpError(delRes.status, platform, txt.slice(0, 140)),
+                error: translateHttpError(delRes.status, platform, redactSensitive(txt.slice(0, 140))),
               });
             }
           }
         } else {
-          const putRes = await fetch(`${apiBase}/repos/${forkOwner}/${repo}/contents/${cleanPath}`, {
+          const putRes = await fetch(`${apiBase}/repos/${encForkOwner}/${encRepo}/contents/${encPath}`, {
             method: 'PUT',
             headers,
             body: JSON.stringify({
@@ -420,11 +689,12 @@ app.post('/api/git/submit-pr', async (req, res) => {
               branch: branchName,
               ...(existingSha ? { sha: existingSha } : {}),
             }),
+            signal: upstreamSignal(),
           });
           if (!putRes.ok) {
             const txt = await putRes.text();
             return res.status(putRes.status).json({
-              error: translateHttpError(putRes.status, platform, txt.slice(0, 140)),
+              error: translateHttpError(putRes.status, platform, redactSensitive(txt.slice(0, 140))),
             });
           }
         }
@@ -436,8 +706,8 @@ app.post('/api/git/submit-pr', async (req, res) => {
       });
 
       // Step 5: Open Pull Request
-      const headRef = forkOwner === owner ? branchName : `${forkOwner}:${branchName}`;
-      const prRes = await fetch(`${apiBase}/repos/${owner}/${repo}/pulls`, {
+      const headRef = forkOwner.toLowerCase() === cleanOwner.toLowerCase() ? branchName : `${forkOwner}:${branchName}`;
+      const prRes = await fetch(`${apiBase}/repos/${encOwner}/${encRepo}/pulls`, {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -446,14 +716,19 @@ app.post('/api/git/submit-pr', async (req, res) => {
           head: headRef,
           base: baseBranch,
         }),
+        signal: upstreamSignal(),
       });
       if (!prRes.ok) {
         const txt = await prRes.text();
         return res
           .status(prRes.status)
-          .json({ error: translateHttpError(prRes.status, platform, txt.slice(0, 160)) });
+          .json({ error: translateHttpError(prRes.status, platform, redactSensitive(txt.slice(0, 160))) });
       }
-      const prJson = (await prRes.json()) as { html_url: string; number: number };
+      const prJson = await parseUpstreamJson<{ html_url: string; number: number }>(
+        prRes,
+        platform,
+        '解析 Pull Request 响应失败'
+      );
       stepsLog.push({ key: 'pr', label: '发起 Pull Request', detail: `#${prJson.number}` });
 
       return res.json({
@@ -466,7 +741,7 @@ app.post('/api/git/submit-pr', async (req, res) => {
       });
     } else {
       // Gitee REST API v5 flow
-      const createBranchRes = await fetch(`${apiBase}/repos/${forkOwner}/${repo}/branches`, {
+      const createBranchRes = await fetch(`${apiBase}/repos/${encForkOwner}/${encRepo}/branches`, {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -474,34 +749,43 @@ app.post('/api/git/submit-pr', async (req, res) => {
           refs: baseBranch,
           branch_name: branchName,
         }),
+        signal: upstreamSignal(),
       });
       if (!createBranchRes.ok) {
         const txt = await createBranchRes.text();
         return res.status(createBranchRes.status).json({
-          error: translateHttpError(createBranchRes.status, platform, txt.slice(0, 140)),
+          error: translateHttpError(createBranchRes.status, platform, redactSensitive(txt.slice(0, 140))),
         });
       }
       stepsLog.push({ key: 'branch', label: '同步主干并创建分支', detail: branchName });
 
       for (const ch of changes) {
         const cleanPath = ch.path.replace(/^\/+/, '');
+        const encPath = encodeRepoPath(cleanPath);
         const existingRes = await fetch(
-          `${apiBase}/repos/${forkOwner}/${repo}/contents/${cleanPath}?ref=${encodeURIComponent(branchName)}&access_token=${encodeURIComponent(token)}`
+          `${apiBase}/repos/${encForkOwner}/${encRepo}/contents/${encPath}?ref=${encodeURIComponent(branchName)}&access_token=${encodeURIComponent(token)}`,
+          { signal: upstreamSignal() }
         );
         const existingJson = existingRes.ok
-          ? ((await existingRes.json()) as { sha?: string })
+          ? await parseUpstreamJson<{ sha?: string }>(existingRes, platform, '查询已有文件 SHA 失败')
           : {};
         const existingSha = existingJson?.sha;
 
         if (ch.action === 'deleted') {
           if (existingSha) {
-            await fetch(
-              `${apiBase}/repos/${forkOwner}/${repo}/contents/${cleanPath}?access_token=${encodeURIComponent(token)}&sha=${encodeURIComponent(existingSha)}&message=${encodeURIComponent(`corpus: remove ${cleanPath}`)}&branch=${encodeURIComponent(branchName)}`,
-              { method: 'DELETE' }
+            const delRes = await fetch(
+              `${apiBase}/repos/${encForkOwner}/${encRepo}/contents/${encPath}?access_token=${encodeURIComponent(token)}&sha=${encodeURIComponent(existingSha)}&message=${encodeURIComponent(`corpus: remove ${cleanPath}`)}&branch=${encodeURIComponent(branchName)}`,
+              { method: 'DELETE', signal: upstreamSignal() }
             );
+            if (!delRes.ok) {
+              const txt = await delRes.text();
+              return res.status(delRes.status).json({
+                error: translateHttpError(delRes.status, platform, redactSensitive(txt.slice(0, 140))),
+              });
+            }
           }
         } else if (existingSha) {
-          const putRes = await fetch(`${apiBase}/repos/${forkOwner}/${repo}/contents/${cleanPath}`, {
+          const putRes = await fetch(`${apiBase}/repos/${encForkOwner}/${encRepo}/contents/${encPath}`, {
             method: 'PUT',
             headers,
             body: JSON.stringify({
@@ -511,15 +795,16 @@ app.post('/api/git/submit-pr', async (req, res) => {
               message: `corpus: update ${cleanPath}`,
               branch: branchName,
             }),
+            signal: upstreamSignal(),
           });
           if (!putRes.ok) {
             const txt = await putRes.text();
             return res.status(putRes.status).json({
-              error: translateHttpError(putRes.status, platform, txt.slice(0, 140)),
+              error: translateHttpError(putRes.status, platform, redactSensitive(txt.slice(0, 140))),
             });
           }
         } else {
-          const postRes = await fetch(`${apiBase}/repos/${forkOwner}/${repo}/contents/${cleanPath}`, {
+          const postRes = await fetch(`${apiBase}/repos/${encForkOwner}/${encRepo}/contents/${encPath}`, {
             method: 'POST',
             headers,
             body: JSON.stringify({
@@ -528,11 +813,12 @@ app.post('/api/git/submit-pr', async (req, res) => {
               message: `corpus: add ${cleanPath}`,
               branch: branchName,
             }),
+            signal: upstreamSignal(),
           });
           if (!postRes.ok) {
             const txt = await postRes.text();
             return res.status(postRes.status).json({
-              error: translateHttpError(postRes.status, platform, txt.slice(0, 140)),
+              error: translateHttpError(postRes.status, platform, redactSensitive(txt.slice(0, 140))),
             });
           }
         }
@@ -543,8 +829,8 @@ app.post('/api/git/submit-pr', async (req, res) => {
         detail: `已提交 ${changes.length} 份语料文件变更`,
       });
 
-      const headRef = forkOwner === owner ? branchName : `${forkOwner}:${branchName}`;
-      const prRes = await fetch(`${apiBase}/repos/${owner}/${repo}/pulls`, {
+      const headRef = forkOwner.toLowerCase() === cleanOwner.toLowerCase() ? branchName : `${forkOwner}:${branchName}`;
+      const prRes = await fetch(`${apiBase}/repos/${encOwner}/${encRepo}/pulls`, {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -554,14 +840,19 @@ app.post('/api/git/submit-pr', async (req, res) => {
           head: headRef,
           base: baseBranch,
         }),
+        signal: upstreamSignal(),
       });
       if (!prRes.ok) {
         const txt = await prRes.text();
         return res
           .status(prRes.status)
-          .json({ error: translateHttpError(prRes.status, platform, txt.slice(0, 160)) });
+          .json({ error: translateHttpError(prRes.status, platform, redactSensitive(txt.slice(0, 160))) });
       }
-      const prJson = (await prRes.json()) as { html_url: string; number: number };
+      const prJson = await parseUpstreamJson<{ html_url: string; number: number }>(
+        prRes,
+        platform,
+        '解析 Pull Request 响应失败'
+      );
       stepsLog.push({ key: 'pr', label: '发起 Pull Request', detail: `#${prJson.number}` });
 
       return res.json({
@@ -574,9 +865,84 @@ app.post('/api/git/submit-pr', async (req, res) => {
       });
     }
   } catch (err) {
-    res.status(502).json({
-      error: '提交贡献时网络连接异常，你的本地草稿已安全保存，请稍后重试。',
-      detail: err instanceof Error ? err.message : String(err),
+    const mapped = formatCatchError(err, '提交贡献时网络连接异常，你的本地草稿已安全保存，请稍后重试。');
+    res.status(mapped.status).json({
+      error: mapped.message,
+      detail: err instanceof Error ? redactSensitive(err.message) : redactSensitive(String(err)),
+    });
+  }
+});
+
+// 5b. Fetch PR Review Status (GitHub / Gitee)
+app.post('/api/git/pr-status', async (req, res) => {
+  const { platform = 'github', owner, repo, prNumber, token, apiBaseUrl } = req.body as {
+    platform?: string;
+    owner?: string;
+    repo?: string;
+    prNumber?: number;
+    token?: string;
+    apiBaseUrl?: string;
+  };
+
+  if (!owner?.trim() || !repo?.trim() || !prNumber) {
+    return res.status(400).json({ error: '缺少仓库信息或 PR 编号。' });
+  }
+
+  const apiBase = getApiBase(platform, apiBaseUrl);
+  const encOwner = encodeSegment(owner.trim());
+  const encRepo = encodeSegment(repo.trim());
+  const url =
+    platform === 'gitee'
+      ? `${apiBase}/repos/${encOwner}/${encRepo}/pulls/${prNumber}${token ? `?access_token=${encodeURIComponent(token)}` : ''}`
+      : `${apiBase}/repos/${encOwner}/${encRepo}/pulls/${prNumber}`;
+
+  try {
+    const prRes = await fetch(url, {
+      headers: buildAuthHeaders(platform, token),
+      signal: upstreamSignal(),
+    });
+    if (!prRes.ok) {
+      const txt = await prRes.text();
+      return res
+        .status(prRes.status)
+        .json({ error: translateHttpError(prRes.status, platform, redactSensitive(txt.slice(0, 140))) });
+    }
+    const body = await parseUpstreamJson<{
+      state?: string;
+      merged?: boolean;
+      merged_at?: string | null;
+      html_url?: string;
+      title?: string;
+      updated_at?: string;
+      created_at?: string;
+      head?: { ref?: string; label?: string };
+    }>(prRes, platform, '读取 PR 审核状态失败');
+    const stateStr = body.state || '';
+    const mergedAt = body.merged_at || '';
+    let status: 'open' | 'merged' | 'closed' = 'closed';
+    if (platform === 'gitee') {
+      if (stateStr === 'merged' || Boolean(mergedAt)) status = 'merged';
+      else if (stateStr === 'open') status = 'open';
+      else status = 'closed';
+    } else {
+      if (Boolean(mergedAt) || body.merged === true) status = 'merged';
+      else if (stateStr === 'open') status = 'open';
+      else status = 'closed';
+    }
+
+    return res.json({
+      prNumber,
+      status,
+      prUrl: body.html_url || '',
+      title: body.title || '',
+      branchName: body.head?.ref || body.head?.label || '',
+      updatedAt: body.updated_at || body.created_at || new Date().toISOString(),
+    });
+  } catch (err) {
+    const mapped = formatCatchError(err, '刷新 PR 审核状态失败，请检查网络连接。');
+    return res.status(mapped.status).json({
+      error: mapped.message,
+      detail: err instanceof Error ? redactSensitive(err.message) : redactSensitive(String(err)),
     });
   }
 });
@@ -603,6 +969,7 @@ function getGeminiClient(): GoogleGenAI | null {
   return new GoogleGenAI({
     apiKey: apiKey.trim(),
     httpOptions: {
+      timeout: 60_000,
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -681,29 +1048,53 @@ app.post('/api/chat', async (req, res) => {
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
 
+  const abortController = new AbortController();
+  let clientClosed = false;
+  const handleClose = () => {
+    if (!res.writableEnded) {
+      clientClosed = true;
+      abortController.abort();
+    }
+  };
+  req.on('close', handleClose);
+  res.on('close', handleClose);
+
   try {
     const chat = ai.chats.create({
       model: selectedModel,
       history: formattedHistory,
       config: {
         systemInstruction,
+        abortSignal: abortController.signal,
       },
     });
 
     const stream = await chat.sendMessageStream({
       message: message.trim(),
+      config: {
+        abortSignal: abortController.signal,
+      },
     });
 
     for await (const chunk of stream) {
+      if (clientClosed || abortController.signal.aborted || res.writableEnded) {
+        await stream.return?.(undefined).catch(() => {});
+        break;
+      }
       const text = chunk.text;
       if (text) {
         res.write(`data: ${JSON.stringify({ delta: text })}\n\n`);
       }
     }
 
-    res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
-    res.end();
+    if (!clientClosed && !res.writableEnded) {
+      res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+      res.end();
+    }
   } catch (err) {
+    if (clientClosed || abortController.signal.aborted || res.writableEnded) {
+      return;
+    }
     const rawMsg = err instanceof Error ? err.message : String(err);
     let friendly = `模型响应异常：${rawMsg}`;
     if (rawMsg.includes('API_KEY_INVALID') || rawMsg.includes('PERMISSION_DENIED') || rawMsg.includes('403')) {
@@ -713,6 +1104,9 @@ app.post('/api/chat', async (req, res) => {
     }
     res.write(`data: ${JSON.stringify({ error: friendly })}\n\n`);
     res.end();
+  } finally {
+    req.off('close', handleClose);
+    res.off('close', handleClose);
   }
 });
 
@@ -1068,4 +1462,10 @@ async function startServer() {
   });
 }
 
-startServer();
+const isDirectRun =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isDirectRun && process.env.WORLDTREE_NO_LISTEN !== '1') {
+  startServer();
+}

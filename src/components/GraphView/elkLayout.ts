@@ -5,7 +5,7 @@ import type { ConceptFlowNode } from './ConceptNode';
 const elk = new ELK();
 
 const NODE_WIDTH = 196;
-const NODE_HEIGHT = 86;
+const NODE_HEIGHT = 88;
 
 export async function layoutDagWithElk(
   nodes: ConceptFlowNode[],
@@ -14,11 +14,6 @@ export async function layoutDagWithElk(
 ): Promise<{ nodes: ConceptFlowNode[]; edges: Edge[] }> {
   if (nodes.length === 0) return { nodes, edges };
 
-  // Notice: Edge direction is dependent (upper) -> dependency (lower).
-  // In BT mode ("自底向上" — Anchors L0 at bottom, High-level concepts at top):
-  // Source (higher L) goes DOWN to Target (lower L), so ELK direction = 'DOWN'.
-  // In TB mode ("自顶向下" — Anchors L0 at top, High-level concepts below):
-  // Source (higher L) sits BELOW Target (lower L), so ELK direction = 'UP'.
   const elkDirection = direction === 'BT' ? 'DOWN' : 'UP';
 
   try {
@@ -27,8 +22,8 @@ export async function layoutDagWithElk(
       layoutOptions: {
         'elk.algorithm': 'layered',
         'elk.direction': elkDirection,
-        'elk.spacing.nodeNode': '42',
-        'elk.layered.spacing.nodeNodeBetweenLayers': '72',
+        'elk.spacing.nodeNode': '48',
+        'elk.layered.spacing.nodeNodeBetweenLayers': '78',
         'elk.layered.nodePlacement.strategy': 'NETWORK_SIMPLEX',
         'elk.edgeRouting': 'SPLINES',
       },
@@ -57,7 +52,6 @@ export async function layoutDagWithElk(
 
     return { nodes: positionedNodes, edges };
   } catch {
-    // Deterministic fallback grouped by computed topological depth
     const byDepth = new Map<number, ConceptFlowNode[]>();
     let maxDepth = 0;
     for (const n of nodes) {
@@ -74,8 +68,8 @@ export async function layoutDagWithElk(
         fallbackNodes.push({
           ...n,
           position: {
-            x: idx * (NODE_WIDTH + 40),
-            y: rowIndex * (NODE_HEIGHT + 72),
+            x: idx * (NODE_WIDTH + 48),
+            y: rowIndex * (NODE_HEIGHT + 78),
           },
         });
       });

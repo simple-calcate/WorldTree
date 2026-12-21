@@ -1,0 +1,185 @@
+name: Release Builds
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    name: Build Linux (.deb & .AppImage)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            desktop-file-utils \
+            fakeroot \
+            dpkg
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release --locked -p worldtree-desktop -p worldtree-cli
+
+      - name: Validate seed corpus with release CLI
+        run: ./target/release/worldtree-cli validate --root .
+
+      - name: Build Linux .deb package
+        run: bash packaging/linux/build-deb.sh
+
+      - name: Install appimagetool
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/bin/appimagetool" "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x "$RUNNER_TEMP/bin/appimagetool"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Build Linux AppImage
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: bash packaging/linux/build-appimage.sh
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: worldtree-linux-x86_64
+          path: |
+            packaging/linux/dist/*.deb
+            packaging/linux/dist/*.AppImage
+            packaging/linux/dist/*.tar.gz
+
+  build-windows:
+    name: Build Windows (.zip & .msi)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release --locked -p worldtree-desktop -p worldtree-cli
+
+      - name: Validate seed corpus with release CLI
+        run: .\target\release\worldtree-cli.exe validate --root .
+
+      - name: Package Windows ZIP
+        shell: pwsh
+        run: pwsh -File packaging/windows/package-zip.ps1
+
+      - name: Install WiX Toolset v4 and build MSI
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 4.*
+          wix build packaging/windows/worldtree.wxs `
+            -d Version=0.1.0 `
+            -d BinDir=target\release `
+            -d RepoRoot=. `
+            -o packaging\windows\dist\worldtree-0.1.0-windows-x86_64.msi
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: worldtree-windows-x86_64
+          path: |
+            packaging/windows/dist/*.zip
+            packaging/windows/dist/*.msi
+
+  build-android:
+    name: Build Android (.apk)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK and build tools
+        run: |
+          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Setup Rust toolchain with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Cache Rust dependencies (src-tauri)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Tauri CLI v2
+        run: cargo install tauri-cli --version "^2" --locked
+
+      - name: Initialize Tauri Android project
+        run: |
+          if [ ! -d src-tauri/gen/android ]; then
+            cargo tauri android init --ci
+          fi
+
+      - name: Build Android APK
+        run: cargo tauri android build --apk --target aarch64 --target armv7 --target x86_64 --ci
+
+      - name: Upload Android APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: worldtree-android-apk
+          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-windows, build-android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-artifacts/**/*

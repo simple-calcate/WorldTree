@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = ["."]
+
+[package]
+name = "worldtree-tauri-e2e"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[lib]
+name = "worldtree_e2e"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+base64 = "0.22"
+tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "time", "sync"] }
+worldtree-core = { path = "../../../crates/worldtree-core" }
+worldtree_tauri_lib = { package = "worldtree-tauri", path = "../../../src-tauri" }
+
+[[bin]]
+name = "tauri_ipc_harness"
+path = "src/bin/tauri_ipc_harness.rs"

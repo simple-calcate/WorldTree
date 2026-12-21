@@ -196,8 +196,11 @@ export interface RepoConfig {
   conceptsDir: string;
   logicDir: string;
   oauthClientId: string;
+  oauthClientSecret?: string;
   token: string;
   username: string;
+  apiBaseUrl?: string;
+  oauthBaseUrl?: string;
 }
 
 export interface DraftChange {
@@ -220,7 +223,7 @@ export interface ContributionRecord {
   prNumber?: number;
   title: string;
   changedCount: number;
-  status: 'submitted' | 'exported_local';
+  status: 'submitted' | 'open' | 'merged' | 'closed' | 'exported_local';
 }
 
 export interface SubmitPipelineStep {

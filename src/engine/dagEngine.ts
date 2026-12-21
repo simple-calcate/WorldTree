@@ -213,63 +213,229 @@ export function buildDagReport(concepts: ConceptCard[], logicCards: LogicCard[] 
     }
   }
 
-  // DFS 3-color cycle detection + canonical cycle path extraction
-  const color: Record<string, 0 | 1 | 2> = {}; // 0=white, 1=gray, 2=black
-  const stack: string[] = [];
-  const cycles: CycleInfo[] = [];
-  const seenCycleSignatures = new Set<string>();
+  // Tarjan's SCC + Johnson's simple cycle enumeration (parity with worldtree-core/src/dag.rs)
+  const MAX_CYCLES = 256;
+
+  const allNodeIds = Object.keys(nodes).sort();
+  const nNodes = allNodeIds.length;
+  const idToIdx = new Map<string, number>();
+  allNodeIds.forEach((id, i) => idToIdx.set(id, i));
+
+  const adj: number[][] = Array.from({ length: nNodes }, () => []);
+  const hasSelfLoop: boolean[] = Array.from({ length: nNodes }, () => false);
+  for (let uIdx = 0; uIdx < nNodes; uIdx++) {
+    const uid = allNodeIds[uIdx];
+    const deps = nodes[uid]?.dependencies || [];
+    for (const dep of deps) {
+      const vIdx = idToIdx.get(dep);
+      if (vIdx !== undefined) {
+        if (uIdx === vIdx) {
+          hasSelfLoop[uIdx] = true;
+        } else {
+          adj[uIdx].push(vIdx);
+        }
+      }
+    }
+  }
+
+  const computeSccs = (subset: number[]): number[][] => {
+    if (subset.length === 0) return [];
+    const localMap = new Map<number, number>();
+    subset.forEach((globalI, localI) => localMap.set(globalI, localI));
+    const k = subset.length;
+    const indices = new Int32Array(k).fill(-1);
+    const lowlink = new Int32Array(k).fill(0);
+    const onStack = new Uint8Array(k);
+    const tarjanStack: number[] = [];
+    let nextIndex = 0;
+    const sccs: number[][] = [];
+
+    const strongconnect = (v: number) => {
+      indices[v] = nextIndex;
+      lowlink[v] = nextIndex;
+      nextIndex += 1;
+      tarjanStack.push(v);
+      onStack[v] = 1;
+
+      const globalV = subset[v];
+      for (const globalW of adj[globalV]) {
+        const w = localMap.get(globalW);
+        if (w === undefined) continue;
+        if (indices[w] === -1) {
+          strongconnect(w);
+          if (lowlink[w] < lowlink[v]) lowlink[v] = lowlink[w];
+        } else if (onStack[w] && indices[w] < lowlink[v]) {
+          lowlink[v] = indices[w];
+        }
+      }
+
+      if (lowlink[v] === indices[v]) {
+        const component: number[] = [];
+        while (tarjanStack.length > 0) {
+          const w = tarjanStack.pop()!;
+          onStack[w] = 0;
+          component.push(subset[w]);
+          if (w === v) break;
+        }
+        component.sort((a, b) => a - b);
+        sccs.push(component);
+      }
+    };
+
+    for (let v = 0; v < k; v++) {
+      if (indices[v] === -1) {
+        strongconnect(v);
+      }
+    }
+    return sccs;
+  };
+
+  const fullSubset = Array.from({ length: nNodes }, (_, i) => i);
+  const sccs = computeSccs(fullSubset).sort((a, b) => (a[0] ?? 0) - (b[0] ?? 0));
+
+  const sccOf = new Int32Array(nNodes);
+  const isCyclicScc = new Uint8Array(sccs.length);
   const cyclicNodeIds = new Set<string>();
   const cyclicEdgeIds = new Set<string>();
 
-  const dfs = (u: string) => {
-    color[u] = 1;
-    stack.push(u);
+  sccs.forEach((comp, sccIdx) => {
+    const cyclic = comp.length >= 2 || (comp.length === 1 && hasSelfLoop[comp[0]]);
+    isCyclicScc[sccIdx] = cyclic ? 1 : 0;
+    for (const u of comp) {
+      sccOf[u] = sccIdx;
+      if (cyclic) {
+        cyclicNodeIds.add(allNodeIds[u]);
+      }
+    }
+  });
 
-    const deps = nodes[u]?.dependencies || [];
-    for (const v of deps) {
-      if (color[v] === 1) {
-        const idx = stack.indexOf(v);
-        if (idx !== -1) {
-          const cycleSegment = stack.slice(idx);
-          const closedNodeIds = [...cycleSegment, v];
-          // Canonicalize signature so A->B->A and B->A->B aren't duplicated
-          const minNode = [...cycleSegment].sort()[0];
-          const minPos = cycleSegment.indexOf(minNode);
-          const canonical = [
-            ...cycleSegment.slice(minPos),
-            ...cycleSegment.slice(0, minPos),
-          ].join('->');
+  for (const edge of edges) {
+    const u = idToIdx.get(edge.source);
+    const v = idToIdx.get(edge.target);
+    if (u !== undefined && v !== undefined && sccOf[u] === sccOf[v] && isCyclicScc[sccOf[u]]) {
+      cyclicEdgeIds.add(edge.id);
+    }
+  }
 
-          if (!seenCycleSignatures.has(canonical)) {
-            seenCycleSignatures.add(canonical);
-            const titles = closedNodeIds.map((nid) => nodes[nid]?.title || nid);
-            cycles.push({
-              nodeIds: closedNodeIds,
-              titles,
-              pathDisplay: titles.join(' → '),
-            });
-          }
+  const cycles: CycleInfo[] = [];
+  const seenCycleSignatures = new Set<string>();
 
-          for (let i = 0; i < closedNodeIds.length - 1; i++) {
-            const from = closedNodeIds[i];
-            const to = closedNodeIds[i + 1];
-            cyclicNodeIds.add(from);
-            cyclicNodeIds.add(to);
-            cyclicEdgeIds.add(`${from}->${to}`);
-          }
-        }
-      } else if (!color[v]) {
-        dfs(v);
+  const pushCycle = (closedNodeIds: string[]) => {
+    if (closedNodeIds.length < 2 || cycles.length >= MAX_CYCLES) return;
+    const cycleSegment = closedNodeIds.slice(0, closedNodeIds.length - 1);
+    let minPos = 0;
+    for (let i = 1; i < cycleSegment.length; i++) {
+      if (cycleSegment[i] < cycleSegment[minPos]) {
+        minPos = i;
+      }
+    }
+    const canonical = [
+      ...cycleSegment.slice(minPos),
+      ...cycleSegment.slice(0, minPos),
+    ].join('->');
+    if (!seenCycleSignatures.has(canonical)) {
+      seenCycleSignatures.add(canonical);
+      const titles = closedNodeIds.map((nid) => nodes[nid]?.title || nid);
+      cycles.push({
+        nodeIds: closedNodeIds,
+        titles,
+        pathDisplay: titles.join(' → '),
+      });
+    }
+  };
+
+  const johnsonUnblock = (u: number, blocked: Uint8Array, bMap: number[][]) => {
+    blocked[u] = 0;
+    const deps = bMap[u];
+    bMap[u] = [];
+    for (const w of deps) {
+      if (blocked[w]) {
+        johnsonUnblock(w, blocked, bMap);
+      }
+    }
+  };
+
+  const johnsonCircuit = (
+    v: number,
+    s: number,
+    subAdj: number[][],
+    localToGlobal: number[],
+    blocked: Uint8Array,
+    bMap: number[][],
+    path: number[]
+  ): boolean => {
+    if (cycles.length >= MAX_CYCLES) return true;
+    let found = false;
+    path.push(v);
+    blocked[v] = 1;
+
+    for (const w of subAdj[v]) {
+      if (cycles.length >= MAX_CYCLES) {
+        found = true;
+        break;
+      }
+      if (w === s) {
+        const closedNodeIds = path.map((li) => allNodeIds[localToGlobal[li]]);
+        closedNodeIds.push(allNodeIds[localToGlobal[s]]);
+        pushCycle(closedNodeIds);
+        found = true;
+      } else if (
+        !blocked[w] &&
+        johnsonCircuit(w, s, subAdj, localToGlobal, blocked, bMap, path)
+      ) {
+        found = true;
       }
     }
 
-    stack.pop();
-    color[u] = 2;
+    if (found) {
+      johnsonUnblock(v, blocked, bMap);
+    } else {
+      for (const w of subAdj[v]) {
+        if (!bMap[w].includes(v)) {
+          bMap[w].push(v);
+        }
+      }
+    }
+
+    path.pop();
+    return found;
   };
 
-  for (const nodeId of Object.keys(nodes)) {
-    if (!color[nodeId]) {
-      dfs(nodeId);
+  // 1. Self-loops
+  for (let uIdx = 0; uIdx < nNodes; uIdx++) {
+    if (hasSelfLoop[uIdx]) {
+      if (cycles.length >= MAX_CYCLES) break;
+      const nid = allNodeIds[uIdx];
+      pushCycle([nid, nid]);
+    }
+  }
+
+  // 2. Elementary cycles in each SCC of size >= 2 via Johnson's algorithm
+  for (const comp of sccs) {
+    if (comp.length < 2 || cycles.length >= MAX_CYCLES) continue;
+    for (let startPos = 0; startPos < comp.length; startPos++) {
+      if (cycles.length >= MAX_CYCLES) break;
+      const sGlobal = comp[startPos];
+      const subSccs = computeSccs(comp.slice(startPos));
+      const targetScc = subSccs.find((c) => c.includes(sGlobal));
+      if (!targetScc || targetScc.length < 2) continue;
+
+      const k = targetScc.length;
+      const globalToLocal = new Map<number, number>();
+      targetScc.forEach((gi, li) => globalToLocal.set(gi, li));
+      const subAdj: number[][] = Array.from({ length: k }, () => []);
+      targetScc.forEach((gi, li) => {
+        for (const gw of adj[gi]) {
+          const lw = globalToLocal.get(gw);
+          if (lw !== undefined) subAdj[li].push(lw);
+        }
+      });
+
+      const sLocal = globalToLocal.get(sGlobal)!;
+      const blocked = new Uint8Array(k);
+      const bMap: number[][] = Array.from({ length: k }, () => []);
+      const path: number[] = [];
+      johnsonCircuit(sLocal, sLocal, subAdj, targetScc, blocked, bMap, path);
     }
   }
 

@@ -91,25 +91,93 @@ export function slugifyTerm(term: string, prefix = ''): string {
   return prefix ? `${prefix}_${base}` : base;
 }
 
+function escapeEmbeddedHeadings(text: string, includeH3 = false): string {
+  return text
+    .split('\n')
+    .map((line) => {
+      const trimmedBs = line.replace(/^\\+/, '');
+      const isH2 = /^##[ \t]/.test(trimmedBs);
+      const isH3 = includeH3 && /^###[ \t]/.test(trimmedBs);
+      return isH2 || isH3 ? `\\${line}` : line;
+    })
+    .join('\n');
+}
+
+function unescapeEmbeddedHeadings(text: string, includeH3 = false): string {
+  return text
+    .split('\n')
+    .map((line) => {
+      if (line.startsWith('\\')) {
+        const afterOne = line.slice(1);
+        const trimmedBs = afterOne.replace(/^\\+/, '');
+        const isH2 = /^##[ \t]/.test(trimmedBs);
+        const isH3 = includeH3 && /^###[ \t]/.test(trimmedBs);
+        if (isH2 || isH3) return afterOne;
+      }
+      return line;
+    })
+    .join('\n');
+}
+
 function splitFrontmatter(markdown: string): {
   meta: Record<string, unknown>;
   body: string;
 } {
-  const normalized = markdown.replace(/\r\n/g, '\n');
-  const match = normalized.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
-  if (!match) {
+  const normalized = markdown.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+  if (normalized === '---') {
+    throw new Error('YAML 头信息缺少闭合的 `---` 分隔线。');
+  }
+  if (!normalized.startsWith('---\n')) {
     return { meta: {}, body: normalized };
   }
-  try {
-    const parsed = yamlLoad(match[1]);
-    const meta =
-      parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-        ? (parsed as Record<string, unknown>)
-        : {};
-    return { meta, body: match[2] || '' };
-  } catch {
-    return { meta: {}, body: match[2] || '' };
+
+  const rest = normalized.slice(4);
+  if (rest === '---') {
+    return { meta: {}, body: '' };
   }
+  if (rest.startsWith('---\n')) {
+    return { meta: {}, body: rest.slice(4) };
+  }
+
+  let searchFrom = 0;
+  let yamlEnd = -1;
+  let bodyStart = -1;
+  while (true) {
+    const pos = rest.indexOf('\n---', searchFrom);
+    if (pos === -1) break;
+    const after = rest.slice(pos + 4);
+    if (after === '' || after.startsWith('\n')) {
+      yamlEnd = pos;
+      bodyStart = after.startsWith('\n') ? pos + 5 : pos + 4;
+      break;
+    }
+    searchFrom = pos + 4;
+  }
+
+  if (yamlEnd === -1) {
+    throw new Error('YAML 头信息缺少闭合的 `---` 分隔线。');
+  }
+
+  const yamlStr = rest.slice(0, yamlEnd);
+  const body = rest.slice(bodyStart);
+  if (!yamlStr.trim()) {
+    return { meta: {}, body };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = yamlLoad(yamlStr);
+  } catch (err) {
+    throw new Error(
+      `YAML 头信息格式有误：${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('YAML 头信息必须为键值对映射结构。');
+  }
+
+  return { meta: parsed as Record<string, unknown>, body };
 }
 
 function splitSections(body: string): Record<string, string> {
@@ -147,6 +215,28 @@ function findSection(sections: Record<string, string>, keywords: string[]): stri
   return '';
 }
 
+export function splitFirstTopLevelPipe(text: string): [string, string | null] {
+  let depth = 0;
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === '[' && text[i + 1] === '[') {
+      depth += 1;
+      i += 2;
+      continue;
+    }
+    if (depth > 0 && text[i] === ']' && text[i + 1] === ']') {
+      depth -= 1;
+      i += 2;
+      continue;
+    }
+    if (depth === 0 && text[i] === '|') {
+      return [text.slice(0, i), text.slice(i + 1)];
+    }
+    i += 1;
+  }
+  return [text, null];
+}
+
 function parseExamples(sectionText: string): BoundaryExample[] {
   if (!sectionText) return [];
   const examples: BoundaryExample[] = [];
@@ -167,9 +257,9 @@ function parseExamples(sectionText: string): BoundaryExample[] {
       rest = rest.replace(/^\[反例\]\s*/, '');
     }
 
-    const parts = rest.split('|');
-    const content = (parts[0] || '').trim();
-    const rawReason = parts.slice(1).join('|').trim();
+    const [rawContent, rawReasonOpt] = splitFirstTopLevelPipe(rest);
+    const content = rawContent.trim();
+    const rawReason = (rawReasonOpt ?? '').trim();
     const reason = rawReason.replace(/^原因[:：]\s*/, '').trim();
 
     if (content || reason) {
@@ -235,12 +325,12 @@ function parseDialogues(sectionText: string): DialogueBranch[] {
       current.turns.push({
         id: `turn_${current.turns.length}_${idx}`,
         role,
-        content: turnMatch[2].trim(),
+        content: unescapeEmbeddedHeadings(turnMatch[2].trim(), true),
       });
-    } else if (current && current.turns.length > 0 && trimmed && !trimmed.startsWith('#')) {
-      // Append continuation lines to the previous turn
+    } else if (current && current.turns.length > 0 && trimmed) {
+      // Append continuation lines to the previous turn (including `# ...` lines)
       const last = current.turns[current.turns.length - 1];
-      last.content = `${last.content}\n${trimmed}`;
+      last.content = `${last.content}\n${unescapeEmbeddedHeadings(trimmed, true)}`;
     }
   });
 
@@ -259,8 +349,8 @@ export function parseConceptMarkdown(markdown: string, fallbackId = 'untitled'):
     ? meta.aliases.map((item) => String(item).trim()).filter(Boolean)
     : [];
 
-  const definition = findSection(sections, ['直白定义', '定义']);
-  const rawAnchor = findSection(sections, ['观测判据', '操作性判据']);
+  const definition = unescapeEmbeddedHeadings(findSection(sections, ['直白定义', '定义']));
+  const rawAnchor = unescapeEmbeddedHeadings(findSection(sections, ['观测判据', '操作性判据']));
   const anchorCriterion = /^（.*）$/.test(rawAnchor.trim()) ? '' : rawAnchor;
   const examples = parseExamples(findSection(sections, ['边界与反例', '正反例', '边界']));
   const dialogues = parseDialogues(findSection(sections, ['追问与推演', '追问', '对话']));
@@ -294,11 +384,13 @@ export function serializeConceptMarkdown(card: ConceptCard): string {
     '---',
     '',
     '## 直白定义',
-    card.definition.trim(),
+    escapeEmbeddedHeadings(card.definition.trim()),
     '',
     '## 观测判据',
-    card.anchorCriterion.trim() ||
-      (card.status === 'anchor' ? '' : '（活跃概念，向下拆解至观测锚点即可）'),
+    escapeEmbeddedHeadings(
+      card.anchorCriterion.trim() ||
+        (card.status === 'anchor' ? '' : '（活跃概念，向下拆解至观测锚点即可）')
+    ),
     '',
     '## 边界与反例',
   ];
@@ -317,7 +409,7 @@ export function serializeConceptMarkdown(card: ConceptCard): string {
     lines.push(`### 分支：${branch.title.trim() || '未命名追问'} | type: ${branch.type}`);
     for (const turn of branch.turns) {
       const roleTag = turn.role === 'user' ? 'U' : 'A';
-      lines.push(`- **${roleTag}**: ${turn.content.trim()}`);
+      lines.push(`- **${roleTag}**: ${escapeEmbeddedHeadings(turn.content.trim(), true)}`);
     }
     lines.push('');
   }
@@ -340,16 +432,21 @@ export function parseLogicMarkdown(markdown: string, fallbackId = 'logic_untitle
     ? meta.related_concepts.map((item) => String(item).trim()).filter(Boolean)
     : [];
 
-  const premise = findSection(sections, ['题目与前提', '前提', '题目']);
+  const premise = unescapeEmbeddedHeadings(findSection(sections, ['题目与前提', '前提', '题目']));
   const rawSteps = findSection(sections, ['分步推导', '推导步骤', '推导']);
   const steps = rawSteps
     .split('\n')
     .map((line) => line.trim())
     .filter(Boolean)
-    .map((line) => line.replace(/^\d+[\.、]\s*/, '').replace(/^-\s*/, '').trim())
+    .map((line) =>
+      unescapeEmbeddedHeadings(
+        line.replace(/^\d+[\.、]\s*/, '').replace(/^-\s*/, '').trim(),
+        false
+      )
+    )
     .filter(Boolean);
 
-  const conclusion = findSection(sections, ['结论']);
+  const conclusion = unescapeEmbeddedHeadings(findSection(sections, ['结论']));
 
   return {
     id,
@@ -379,7 +476,7 @@ export function serializeLogicMarkdown(card: LogicCard): string {
     '---',
     '',
     '## 题目与前提',
-    card.premise.trim(),
+    escapeEmbeddedHeadings(card.premise.trim()),
     '',
     '## 分步推导',
   ];
@@ -387,11 +484,11 @@ export function serializeLogicMarkdown(card: LogicCard): string {
   card.steps.forEach((step, idx) => {
     const cleaned = step.trim();
     if (cleaned) {
-      lines.push(`${idx + 1}. ${cleaned}`);
+      lines.push(`${idx + 1}. ${escapeEmbeddedHeadings(cleaned)}`);
     }
   });
 
-  lines.push('', '## 结论', card.conclusion.trim());
+  lines.push('', '## 结论', escapeEmbeddedHeadings(card.conclusion.trim()));
 
   return `${lines.join('\n').trimEnd()}\n`;
 }
