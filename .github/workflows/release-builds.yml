@@ -138,7 +138,7 @@ jobs:
 
       - name: Install Android NDK and build tools
         run: |
-          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018"
           echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
           echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
@@ -159,6 +159,18 @@ jobs:
         run: |
           if [ ! -d src-tauri/gen/android ]; then
             cargo tauri android init --ci
+          fi
+          GRADLE_FILE="src-tauri/gen/android/app/build.gradle.kts"
+          if [ -f "$GRADLE_FILE" ]; then
+            python3 - "$GRADLE_FILE" <<'PY'
+          import re, sys, pathlib
+          p = pathlib.Path(sys.argv[1])
+          s = p.read_text()
+          s = re.sub(r'(compileSdk(?:Version)?\s*=\s*)\d+', r'\g<1>36', s)
+          s = re.sub(r'(targetSdk(?:Version)?\s*=\s*)\d+', r'\g<1>36', s)
+          s = re.sub(r'(minSdk(?:Version)?\s*=\s*)\d+', r'\g<1>36', s)
+          p.write_text(s)
+          PY
           fi
 
       - name: Build Android APK

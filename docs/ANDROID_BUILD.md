@@ -18,7 +18,7 @@ WorldTree separates the native GPUI desktop binary (`crates/worldtree-desktop`) 
   - `identifier`: `"org.worldtree.knowledgemap"`
   - `build.beforeBuildCommand`: `"npm run build"`
   - `build.frontendDist`: `"../dist"`
-  - `bundle.android.minSdkVersion`: `24`
+  - `bundle.android.minSdkVersion`: `36` (targets the latest two Android releases: Android 16 / API 36 and Android 17 / API 37)
   - `bundle.icon`: `icons/32x32.png`, `icons/128x128.png`, `icons/icon.ico`, `icons/icon.png`
 - **`src-tauri/capabilities/default.json`**:
   - Grants sandboxed recursive read/write access to app-private storage (`fs:allow-appdata-read-recursive`, `fs:allow-appdata-write-recursive`) and user documents (`fs:allow-document-read-recursive`, `fs:allow-document-write-recursive`), plus `core:default`, `opener:default`, `dialog:default`, `fs:default`.
@@ -45,7 +45,7 @@ Install and configure the following tools before initializing or building Androi
      export PATH="$JAVA_HOME/bin:$PATH"
      ```
 4. **Android SDK (`ANDROID_HOME`)**
-   - Install Android SDK Command-line Tools, `platform-tools`, `platforms;android-34` or `platforms;android-35`, and `build-tools;35.0.0` (or `34.0.0`).
+   - Install Android SDK Command-line Tools, `platform-tools`, `platforms;android-36`, and `build-tools;36.0.0`.
    - Export `ANDROID_HOME` (and optionally `ANDROID_SDK_ROOT`):
      ```bash
      export ANDROID_HOME=/path/to/android-sdk
@@ -54,7 +54,7 @@ Install and configure the following tools before initializing or building Androi
 5. **Android NDK (`NDK_HOME`)**
    - Install NDK (e.g. `ndk;27.2.12479018` or `ndk;26.3.11579264`) via `sdkmanager`:
      ```bash
-     sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+     sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018"
      export NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
      ```
 6. **Rust Android Compilation Targets**
