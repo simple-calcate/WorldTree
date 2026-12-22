@@ -22,3 +22,9 @@ packaging/**/build/
 *.apk
 AppDir/
 *.AppDir/
+
+# Android signing secrets
+*.jks
+*.keystore
+*.p12
+keystore.properties

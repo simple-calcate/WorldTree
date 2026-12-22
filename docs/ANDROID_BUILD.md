@@ -118,7 +118,20 @@ Generated APK artifacts appear under:
 
 ### Step 3: Release Keystore Signing (Production Builds)
 
-To sign release APKs outside debug/unsigned builds, generate a keystore with `keytool` and configure `src-tauri/gen/android/keystore.properties` (never commit `.jks` or `.keystore` secrets to Git):
+#### Automated GitHub Actions Signing (Recommended)
+
+`release-builds.yml` automatically zipaligns, signs (`v1` + `v2` + `v3` schemes), and verifies the release APK with `apksigner` when the following repository secrets are configured:
+
+- `ANDROID_KEYSTORE_BASE64` — base64-encoded PKCS12 (`.p12` / `.keystore`) release keystore
+- `ANDROID_KEYSTORE_PASSWORD` — keystore password
+- `ANDROID_KEY_ALIAS` — signing key alias (e.g. `worldtree`)
+- `ANDROID_KEY_PASSWORD` — private key password
+
+When configured, the workflow publishes `worldtree-<version>-android-universal.apk` (signed). Without secrets (e.g., on forks), it emits a warning and uploads an unsigned APK instead. Never commit `.jks`, `.keystore`, `.p12`, or `keystore.properties` files to Git.
+
+#### Local Signing
+
+To sign release APKs locally outside CI, generate a keystore with `keytool` (or `openssl pkcs12`) and configure `src-tauri/gen/android/keystore.properties`:
 
 ```properties
 password=<KEYSTORE_PASSWORD>

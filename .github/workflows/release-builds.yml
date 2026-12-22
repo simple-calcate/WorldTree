@@ -195,11 +195,59 @@ jobs:
       - name: Build Android APK
         run: cargo tauri android build --apk --target aarch64 --target armv7 --target x86_64 --ci
 
+      - name: Sign and verify Android APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="android-dist"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+          UNSIGNED_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*-release-unsigned.apk' | head -n 1 || true)"
+          if [ -z "$UNSIGNED_APK" ]; then
+            echo "ERROR: No unsigned release APK found." >&2
+            find src-tauri/gen/android/app/build/outputs/apk -type f || true
+            exit 1
+          fi
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then
+            VERSION="0.1.0"
+          fi
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            KEYSTORE_PATH="$RUNNER_TEMP/worldtree-release.p12"
+            trap 'rm -f "$KEYSTORE_PATH"' EXIT
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+            chmod 600 "$KEYSTORE_PATH"
+            ALIGNED_APK="$RUNNER_TEMP/worldtree-aligned.apk"
+            SIGNED_APK="$OUT_DIR/worldtree-${VERSION}-android-universal.apk"
+            BUILD_TOOLS="$ANDROID_HOME/build-tools/36.0.0"
+            "$BUILD_TOOLS/zipalign" -p -f 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks "$KEYSTORE_PATH" \
+              --ks-type PKCS12 \
+              --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --key-pass env:ANDROID_KEY_PASSWORD \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --out "$SIGNED_APK" \
+              "$ALIGNED_APK"
+            "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$SIGNED_APK"
+            rm -f "$ALIGNED_APK"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 not configured; uploading unsigned APK."
+            cp "$UNSIGNED_APK" "$OUT_DIR/worldtree-${VERSION}-android-universal-unsigned.apk"
+          fi
+
       - name: Upload Android APK artifacts
         uses: actions/upload-artifact@v4
         with:
           name: worldtree-android-apk
-          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          path: android-dist/*.apk
 
   release:
     name: Publish GitHub Release
